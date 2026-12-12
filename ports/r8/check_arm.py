@@ -24,7 +24,7 @@ SCOPE_IMPORTS = {
     'is_camera', 'menu_add', 'menu_remove', 'snprintf', 'is_movie_mode',
     'lv', 'lv_paused', 'lv_dispsize', '__recording', '__recording_custom',
     'video_mode_crop', 'video_mode_fps', 'video_mode_standby_low_res', 'video_mode_uhd',
-    'raw_lv_is_enabled', 'raw_info', 'raw_capture_info',
+    'raw_lv_is_enabled', 'raw_info', 'raw_capture_info', 'get_ms_clock', 'video_mode_resolution',
     '__aeabi_idiv', '__aeabi_idivmod', '__aeabi_uidiv', 'memcpy', 'memset',
 }
 
@@ -43,14 +43,15 @@ def check(source, *, scope_only=False):
         # isolated object test, NOT the generic ARMv5TE ML module distribution.
         flags = ['-march=armv7-a', '-Werror', '-Wformat=2', '-fno-builtin-snprintf']
         sources = ['r8scope.c', 'geometry.c']
-        required = {'__module_info_r8scope', '__module_cbr_r8scope', 'r8_on_raw', 'r8_fit_crops'}
+        required = {'__module_info_r8scope', '__module_cbr_r8scope', 'r8_on_raw', 'r8_on_tick', 'r8_fit_crops'}
     else:
         flags = ['-march=armv5te', '-Wno-format']
         sources = SOURCES
         required = {'r8_gate_update', 'r8_gate_select', 'r8_capture_pending'}
     with tempfile.TemporaryDirectory(prefix='r8-check-') as tmp:
         tree = Path(tmp).resolve()/'src'
-        stage(source, tree, scope_only=scope_only)
+        revision = stage(source, tree, scope_only=scope_only)
+        print(f'Checking {revision} ({"observer" if scope_only else "recorder patch"})')
         module = tree/(SCOPE if scope_only else MODULE)
         build = module/'build'
         build.mkdir()
@@ -74,7 +75,7 @@ def check(source, *, scope_only=False):
         if scope_only:
             imports = symbols(module, target, '--undefined-only')
             expected = {'is_camera', 'raw_info', 'raw_capture_info', 'raw_lv_is_enabled',
-                        'menu_add', 'menu_remove', 'snprintf'}
+                        'menu_add', 'menu_remove', 'snprintf', 'get_ms_clock', 'video_mode_resolution'}
             if expected - imports:
                 raise ValueError(f'Missing scope imports: {sorted(expected - imports)}')
             if imports - SCOPE_IMPORTS:
@@ -86,7 +87,7 @@ def check(source, *, scope_only=False):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('source', type=Path, help='pinned R8.140 upstream Git tree, not this R6 tree')
+    cli.add_argument('source', type=Path, help='pinned R8.140 Git tree, or R8.150 for r8scope only')
     cli.add_argument('--target', choices=('mlv_lite', 'r8scope'), default='mlv_lite')
     args = cli.parse_args()
     try:

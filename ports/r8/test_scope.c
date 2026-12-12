@@ -37,7 +37,16 @@ static struct menu_entry *item;
 static const char *camera = "R8", *firmware = "1.6.0";
 static int lv = 1, lv_paused, movie = 1, RECORDING, lv_dispsize = 1, video_mode_crop;
 static int video_mode_fps = 30, video_mode_uhd = 1, video_mode_standby_low_res = 1;
-static int enabled = 1, queries;
+static int enabled = 1, queries, video_mode_resolution;
+static unsigned now_ms;
+static void (*on_clock)(void), (*on_query)(void);
+
+/* Inject deterministic preemption inside clock and RAW state reads. */
+static int get_ms_clock(void)
+{
+    if (on_clock) on_clock();
+    return (int)now_ms;
+}
 static struct {
     unsigned api_version;
     void *buffer;
@@ -48,7 +57,12 @@ static struct { int binning_x, skipping_x, binning_y, skipping_y; } raw_capture_
 
 static int is_camera(const char *m, const char *v) { return !strcmp(m, camera) && !strcmp(v, firmware); }
 static int is_movie_mode(void) { return movie; }
-static int raw_lv_is_enabled(void) { queries++; return enabled; }
+static int raw_lv_is_enabled(void)
+{
+    queries++;
+    if (on_query) on_query();
+    return enabled;
+}
 static void menu_add(const char *name, struct menu_entry *m, int count)
 {
     assert(!item && !strcmp(name, "Debug") && count == 1);
@@ -73,7 +87,6 @@ static struct display draw(void)
 static struct display once(void)
 {
     item->select(NULL, 1);
-    assert(!strcmp(draw().value, "Waiting"));
     assert(CBR_RAW_INFO_UPDATE(0) == CBR_RET_CONTINUE);
     struct display d = draw();
     item->select(NULL, 1);
@@ -87,6 +100,8 @@ static void test_observer(void)
     assert(init() == CBR_RET_ERROR && !item);
     camera = "R8";
     firmware = "1.4.0";
+    assert(init() == CBR_RET_ERROR && !item);
+    firmware = "1.5.0";
     assert(init() == CBR_RET_ERROR && !item);
     firmware = "1.6.0";
     assert(!init() && item && !strcmp(draw().value, "OFF"));
@@ -109,7 +124,8 @@ static void test_observer(void)
     BLOCK(lv, 0); BLOCK(lv_paused, 1); BLOCK(movie, 0); BLOCK(RECORDING, 1);
     BLOCK(lv_dispsize, 5); BLOCK(video_mode_crop, 1); BLOCK(raw_info.api_version, 2);
     BLOCK(enabled, 0); BLOCK(enabled, -1); BLOCK(raw_info.bits_per_pixel, 12);
-    BLOCK(raw_capture_info.binning_x, 0); BLOCK(raw_info.pitch, 100);
+    BLOCK(video_mode_fps, 0); BLOCK(video_mode_resolution, 1); BLOCK(video_mode_uhd, -1);
+    BLOCK(video_mode_standby_low_res, 2); BLOCK(raw_capture_info.binning_x, 0); BLOCK(raw_info.pitch, 100);
 #undef BLOCK
     raw_info.buffer = NULL;
     assert(!strcmp(once().value, "Rejected"));
@@ -119,6 +135,97 @@ static void test_observer(void)
     assert(!deinit() && !item && !CBR_RAW_INFO_UPDATE(0) && queries == before);
     assert(!init() && !strcmp(draw().value, "OFF") && !deinit());
     puts("Observer: identity, opt-in, cancel, one-shot, state/metadata rejection and reset passed");
+}
+
+static void cancel_in_query(void)
+{
+    on_query = NULL;
+    item->select(NULL, 1);
+}
+
+static void rearm_in_clock(void)
+{
+    on_clock = NULL;
+    item->select(NULL, 1);
+    item->select(NULL, 1);
+}
+
+static void change_in_query(void)
+{
+    on_query = NULL;
+    movie = 0;
+}
+
+static void event_in_clock(void)
+{
+    on_clock = NULL;
+    assert(!CBR_RAW_INFO_UPDATE(0));
+}
+
+static void test_wait(void)
+{
+    assert(!init());
+    int before = queries;
+    enabled = 0;
+    item->select(NULL, 1);
+    assert(!strcmp(draw().value, "RAW LV off"));
+    enabled = -1;
+    assert(!strcmp(draw().value, "RAW LV unknown"));
+    enabled = 1;
+    now_ms += 4999;
+    assert(!CBR_SECONDS_CLOCK(0) && !strcmp(draw().value, "Waiting"));
+    assert(!CBR_RAW_INFO_UPDATE(0) && queries == before + 4);
+    now_ms += 6000;
+    video_mode_uhd = 0;
+    assert(!CBR_SECONDS_CLOCK(0) && strstr(draw().rinfo, "UHD:1")); /* historical */
+    video_mode_uhd = 1;
+    item->select(NULL, 1);
+
+    /* Expire via tick (menu closed), event itself, or menu; include unsigned
+     * wrap and the signed boundary in the core's int millisecond clock. */
+    for (int i = 0; i < 3; i++) {
+        now_ms = (i == 0 ? UINT_MAX : INT_MAX) - 2000u;
+        enabled = i != 0;
+        item->select(NULL, 1);
+        now_ms += 4999;
+        assert(!CBR_SECONDS_CLOCK(0));
+        assert(!strcmp(draw().value, i ? "Waiting" : "RAW LV off"));
+        before = queries;
+        now_ms++;
+        if (i == 0) assert(!CBR_SECONDS_CLOCK(0));
+        if (i == 1) assert(!CBR_RAW_INFO_UPDATE(0));
+        assert(!strcmp(draw().value, "Timed out"));
+        assert(!CBR_RAW_INFO_UPDATE(0) && queries == before);
+        item->select(NULL, 1);
+    }
+
+    int *changes[] = {&video_mode_fps, &video_mode_uhd, &video_mode_standby_low_res,
+                      &lv_dispsize, &RECORDING, &video_mode_crop, &lv_paused, &movie};
+    for (unsigned i = 0; i < COUNT(changes); i++) {
+        item->select(NULL, 1);
+        *changes[i] ^= 1;
+        if (i % 2) assert(!CBR_SECONDS_CLOCK(0));
+        else assert(!CBR_RAW_INFO_UPDATE(0));
+        *changes[i] ^= 1;
+        assert(!CBR_RAW_INFO_UPDATE(0) && !strcmp(draw().value, "Invalid mode"));
+        item->select(NULL, 1);
+    }
+    item->select(NULL, 1);
+    on_query = change_in_query;
+    assert(!CBR_RAW_INFO_UPDATE(0) && !strcmp(draw().value, "Invalid mode"));
+    movie = 1;
+    item->select(NULL, 1);
+    item->select(NULL, 1);
+    on_query = cancel_in_query;
+    assert(!CBR_RAW_INFO_UPDATE(0) && !strcmp(draw().value, "OFF"));
+    item->select(NULL, 1);
+    now_ms += 6000;
+    on_clock = rearm_in_clock;
+    assert(!CBR_SECONDS_CLOCK(0) && !strcmp(draw().value, "Waiting"));
+    on_clock = event_in_clock;
+    assert(!CBR_SECONDS_CLOCK(0) && strstr(draw().value, "Held"));
+    assert(!deinit() && !CBR_SECONDS_CLOCK(0));
+    puts("Wait: RAW status, deadline, rollover, invalidation, re-arm and preemption passed");
 }
 
 /* Independent oracle: try all packed widths, keeping the largest legal one. */
@@ -183,6 +290,7 @@ static void test_geometry(void)
 int main(void)
 {
     test_observer();
+    test_wait();
     test_geometry();
     return 0;
 }

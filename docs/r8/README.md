@@ -85,10 +85,13 @@ $env:R8_TEST_JPEG_ROLL = $env:R8_TEST_ROLL
 
 [`r8scope.c`](../../ports/r8/R8.160/r8scope.c) 与下方 MLV Lite 补丁是**两个互相独立**的实验。`R8.160` 放在 `ports/r8/` 下，不是 `platform/` 中的可启动平台。此处没有移植或猜测任何硬件地址。仅用参考树的通用模块头文件和接口做目标文件检查，不代表存在同版本可加载的核心。
 
-- 代码用 `is_camera("R8", "1.6.0")` 过滤核心报告的机型和版本。默认关闭，按一次 SET 才等待下一次 `CBR_RAW_INFO_UPDATE`，再次按 SET 取消或清除。只复制一次元数据；显示的是快照，不跟随后续模式变化。参考树 `src/raw.c` 在更新成功后、持有 RAW 信号量时发出此事件。回调不做窗口计算、菜单绘制、像素读取或写卡。
-- **不会主动开启 RAW。** 如果未来的核心不提供这个事件，或没有其他来源使 RAW 参数更新，就一直停在等待状态。没有快照不意味着不支持全高读出。拒绝非短片待机、变焦、裁切、录制中、RAW 未启用、未知 API 和空缓冲。`set` 是菜单标称帧率，不是测量值。读出步长来自核心的描述，也不是独立的传感器测量。
+- `is_camera("R8", "1.6.0")` 只接受核心报告的这一机型和版本。默认关闭。按 SET 监听一次，5 秒内只接受未变动的 1×、未裁切短片待机；再次按 SET 取消或清除。`RAW LV off` 表示核心报告 RAW 未开启，`Waiting` 表示已开启但尚未收到更新。两者都不主动请求 RAW；等待期间允许其他来源开启 RAW。`Timed out` 只表示没有及时收到事件，不代表不支持全高读出。
+- 参考树 `src/raw.c` 只在 RAW 参数更新成功时发出 `CBR_RAW_INFO_UPDATE`，**不是逐帧通知**。菜单关闭时由 `CBR_SECONDS_CLOCK` 检查；重绘和事件本身也核对时间，不接受截止时刻及之后到达的事件。检测到标称帧率、UHD、低分辨率待机或其他受检模式变化即作废。只检查这些采样时刻，不能排除两次检查之间曾切换再复原，也不能替 1.6.0 验证 `is_movie_mode()`。
+- 事件回调处于 RAW 信号量内，只复制一次元数据，不等待、不读像素、不写卡、不计算窗口。RAW 未启用、API 版本未知或空缓冲会被拒绝。`Held` 表示历史快照，之后切换模式不会更新；`set` 是标称帧率，读出步长来自核心，都不是独立测量。
 - [`geometry.c`](../../ports/r8/R8.160/geometry.c) 校验 14 位打包、行跨度、帧长度、有效区及采样步长。按 `(宽 × 横向步长) : (高 × 纵向步长)` 分别求精确 3:2 和 4:3 的最大内接窗口，并对齐到 8 像素列组、偶数行和 16 字节负载。另算保持有效区全宽做 3:2 至少还差多少行（不含对齐损耗）。即使差 0 行，也不能证明当前视野等同照片。
 - **两个测试用例，不是 1.6.0 实测**：用 1.4.0 参考待机几何输入，得到 1992×664 和 1760×660 的存储窗口，纵向步长是横向的两倍。用假设的方形采样 3840×2160 输入，3:2 只能内裁到 3240×2160；若要保留全宽，还差 400 行。两种情况下都没有多读出一行。
+
+**另一个编译参考**：[DangLamTung 的 R8.150 树](https://github.com/DangLamTung/magic-lantern-r8_build150/tree/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/platform/R8.150) 的 `features.h` 定义了 `CONFIG_RAW_LIVEVIEW`，但 [读出说明](https://github.com/DangLamTung/magic-lantern-r8_build150/blob/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/src/raw.c#L950-L959) 仍标注 1.4.0。该提交只用于 `r8scope` 的接口编译检查，不用于录制补丁、启动或实测推断。[reticulatedpines 的这个提交](https://github.com/reticulatedpines/magiclantern_simplified/tree/142472e95054d73640f50789ac0fd66325499d82/platform) 有 `RP.160`，不是 `R8.160`。这几棵树均未提供匹配的 1.6.0 平台。
 
 ### 1.4.0 参考实验：MLV Lite
 
@@ -109,6 +112,11 @@ git -C ../r8-ref checkout --detach 8d47c764d678281f0598632f3b7960edd61ac68e
 cc -std=c11 -Wall -Wextra -Werror ports/r8/test_scope.c ports/r8/R8.160/geometry.c -o ../scope-test.exe
 & ../scope-test.exe
 python ports/r8/check_arm.py ../r8-ref --target r8scope
+
+# 可选：独立检查另一棵参考树。仍只编译观察模块，并未放开机型过滤。
+git clone --no-checkout https://github.com/DangLamTung/magic-lantern-r8_build150.git ../r8-ref150
+git -C ../r8-ref150 checkout --detach 5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc
+python ports/r8/check_arm.py ../r8-ref150 --target r8scope
 
 # 单独复现 1.4.0 参考补丁，不依赖上面的检查模块。
 python ports/r8/stage.py ../r8-ref ../r8-staged

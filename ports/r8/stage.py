@@ -9,6 +9,8 @@ import tempfile
 import zipfile
 
 BASE = '8d47c764d678281f0598632f3b7960edd61ac68e'
+# DangLamTung/magic-lantern-r8_build150: generic observer headers only.
+SCOPE_150 = '5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc'
 HERE = Path(__file__).resolve().parent
 MODULE = Path('modules/raw_video/mlv_lite')
 SCOPE = Path('modules/dev_tools/r8scope')
@@ -18,14 +20,16 @@ def stage(source, output, *, scope_only=False):
     if output.exists() or output.is_symlink():
         raise ValueError('Output must be a new directory')
     git = ['git', '-C', str(source)]
-    if subprocess.check_output(git + ['rev-parse', 'HEAD'], text=True).strip() != BASE:
-        raise ValueError(f'Wrong ML source. Expected bilalfakhouri/magiclantern_simplified at {BASE}')
+    revision = subprocess.check_output(git + ['rev-parse', 'HEAD'], text=True).strip()
+    allowed = (BASE, SCOPE_150) if scope_only else (BASE,)
+    if revision not in allowed:
+        raise ValueError(f'Wrong ML source. Expected pinned commit: {" or ".join(allowed)}')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.og-src-', dir=output.parent) as temp:
         archive = Path(temp).resolve() / 'source.zip'
         work = archive.parent / 'src'
         # Read the commit object, never the caller's working copy or camera files.
-        subprocess.run(git + ['archive', '--format=zip', '-o', str(archive), BASE], check=True)
+        subprocess.run(git + ['archive', '--format=zip', '-o', str(archive), revision], check=True)
         with zipfile.ZipFile(archive) as z:
             z.extractall(work)
         if scope_only:
@@ -44,6 +48,7 @@ def stage(source, output, *, scope_only=False):
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         work.rename(output)
+    return revision
 
 
 if __name__ == '__main__':
