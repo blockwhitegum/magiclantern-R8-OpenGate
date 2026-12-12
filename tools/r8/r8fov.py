@@ -13,6 +13,7 @@ import numpy as np
 
 import cr3
 import r8burst
+from outer_bands import OuterBands
 from registration import HEIGHT, WIDTH, features, register, summarize
 
 
@@ -53,7 +54,7 @@ def sample_indices(count):
     return (0, count // 2, count - 1)
 
 
-def video_frames(path, roll_count=None):
+def video_series(path, roll_count=None, *, all_frames=False):
     """Decode in presentation order. A known-length review clip is a control only."""
     path = str(path.resolve(strict=True))
     probe = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'V',
@@ -80,30 +81,54 @@ def video_frames(path, roll_count=None):
             raise ValueError('Control clip must correspond frame-for-frame to the supplied roll')
         indices = sample_indices(count)
     height = round(h * WIDTH / w)
-    select = '+'.join(f'eq(n\\,{i})' for i in indices)
+    if all_frames:
+        indices = range(count)
+    return [w, h], _decode(path, indices, height, all_frames)
+
+
+def _decode(path, indices, height, all_frames):
+    # Stream even on a full sweep: retaining descriptors for a whole clip can
+    # cost several GB. Compare the actual decoder count with nb_frames.
+    filters = []
+    if not all_frames:
+        filters.append('select=' + '+'.join(f'eq(n\\,{i})' for i in indices))
+    filters.append(f'scale={WIDTH}:{height}:flags=area')
     cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-noautorotate', '-i', path,
-           '-map', '0:V:0', '-vf', f'select={select},scale={WIDTH}:{height}:flags=area',
-           '-fps_mode', 'passthrough', '-frames:v', '3', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1']
-    buf = subprocess.check_output(cmd)
-    if len(buf) != WIDTH * height * 3:
-        raise ValueError('Could not decode three distinct video positions')
-    frames = np.frombuffer(buf, np.uint8).reshape(3, height, WIDTH)
-    return [w, h], {i: features(frame) for i, frame in zip(indices, frames)}
+           '-map', '0:V:0', '-vf', ','.join(filters), '-fps_mode', 'passthrough',
+           '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1']
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        try:
+            for i in indices:
+                buf = proc.stdout.read(WIDTH * height)
+                if len(buf) != WIDTH * height:
+                    raise ValueError(f'Missing or incomplete video frame at index {i}')
+                gray = np.frombuffer(buf, np.uint8).reshape(height, WIDTH)
+                yield i, features(gray)
+            if proc.stdout.read(1) or proc.wait():
+                raise ValueError('Unexpected extra video frame or decode failure')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def video_frames(path, roll_count=None):
+    """Materialize only the small three-sample selection for paired controls."""
+    size, series = video_series(path, roll_count)
+    return size, dict(series)
 
 
 def result(reference, other, index):
     return dict(index=index, **register(reference, other))
 
 
-def stability(reference, observations):
+def stability(checks):
     # This is a negative control for camera movement, NOT a crop measurement.
-    checks = [result(reference, frame, i) for i, frame in observations.items()]
     passed = all(r['status'] == 'consistent' and
                  max(abs(x - 100) for x in r['span_percent']) <= .4 and
                  max(map(abs, r['centre_offset_percent'])) <= .6 and
                  abs(r['rotation_deg']) <= .3 for r in checks)
     for r in checks:
-        for key in ('span_percent', 'margin_ltrb_percent', 'corners_px'):
+        for key in ('span_percent', 'affine_span_percent', 'margin_ltrb_percent', 'corners_px'):
             r.pop(key, None)
     return dict(status='stable' if passed else 'unreliable', samples=checks)
 
@@ -126,11 +151,11 @@ def controls(roll, videos, all_raw):
         modes[f'control_{number}'] = dict(raster=size, **group)
     report = dict(experiment='within_roll_controls', reference='corresponding RAW sample',
                   camera_mode_comparison=False, modes=modes,
-                  stability=stability(raw[0], {i: raw[i] for i in indices[1:]}))
+                  stability=stability([result(raw[0], raw[i], i) for i in indices[1:]]))
     return report, raw[indices[1]].gray
 
 
-def compare(still, roll, uhd):
+def compare(still, roll, uhd, *, all_frames=False):
     if sum(p is not None for p in (still, roll, uhd)) < 2:
         raise ValueError('Supply at least two of --still, --roll and --uhd')
     modes = {}
@@ -139,24 +164,43 @@ def compare(still, roll, uhd):
             raise ValueError('--still must be an ordinary single RAW exposure')
         reference = raw_frame(still, 0)
     report = dict(experiment='matched_captures', reference='still' if still else 'roll[0]',
-                  camera_mode_comparison=True, modes=modes, camera_origin_verified=False)
+                  camera_mode_comparison=True, modes=modes, camera_origin_verified=False,
+                  sampling='all' if all_frames else 'three')
     if roll:
-        indices = sample_indices(cr3.inspect(roll).frames)
-        raw = {i: raw_frame(roll, i) for i in indices}
-        report['stability'] = stability(raw[0], {i: raw[i] for i in indices[1:]})
-        if still:
-            modes['burst'] = summarize([result(reference, raw[i], i) for i in indices])
-        else:
-            reference = raw[0]
+        count = cr3.inspect(roll).frames
+        indices = sample_indices(count)
+        first = raw_frame(roll, 0)
+        if not still:
+            reference = first
+    bands = None
     if uhd:
-        size, frames = video_frames(uhd)
-        group = summarize([result(reference, frame, i) for i, frame in frames.items()])
+        size, frames = video_series(uhd, all_frames=all_frames)
+        group = summarize([result(reference, frame, i) for i, frame in frames])
         modes['uhd_input'] = dict(raster=size, **group)
+        if all_frames and still and roll and group['status'] == 'consistent':
+            bands = OuterBands(reference.gray, group['samples'])
+    if roll:
+        checks, samples = [], []
+        for i in range(count) if all_frames else indices:
+            frame = raw_frame(roll, i) if i else first
+            if i:
+                checks.append(result(first, frame, i))
+            if still:
+                samples.append(result(reference, frame, i))
+            if bands is not None:
+                bands.add(frame.gray)
+        report['stability'] = stability(checks)
+        if still:
+            modes['burst'] = summarize(samples)
     if roll and report['stability']['status'] != 'stable':
         # With a separate still, the still vs UHD comparison is independent of the roll.
         key = 'burst' if still else 'uhd_input'
-        modes[key] = dict(status='inconclusive', reasons=['unstable or unmatchable reference roll'])
+        modes[key] = dict(status='inconclusive', reasons=['unstable or unmatchable reference roll'],
+                          samples=modes[key]['samples'])
+    if bands is not None and modes['burst']['status'] == 'consistent':
+        report['outer_bands'] = bands.summary()
     return report, reference.gray
+
 
 PALETTE = [(197, 229, 96), (100, 188, 255), (246, 184, 119), (171, 148, 255)]  # BGR
 
@@ -223,6 +267,8 @@ def main():
     compare_parser.add_argument('--still', type=Path, help='ordinary 3:2 R8 CR3')
     compare_parser.add_argument('--roll', type=Path, help='RAW burst CR3')
     compare_parser.add_argument('--uhd', type=Path, help='camera original 3840x2160 MP4')
+    compare_parser.add_argument('--all-frames', action='store_true',
+                                help='register every video and burst frame, including button motion')
     check = modes.add_parser('controls', help='compare paired samples within a roll, NOT separate modes')
     check.add_argument('roll', type=Path)
     check.add_argument('videos', nargs='*', type=Path, help='optional same-sequence exports')
@@ -239,7 +285,7 @@ def main():
         if args.command == 'controls':
             report, gray = controls(args.roll, args.videos, args.all_raw)
         else:
-            report, gray = compare(args.still, args.roll, args.uhd)
+            report, gray = compare(args.still, args.roll, args.uhd, all_frames=args.all_frames)
         save_report(args.out, report, gray)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, cv.error) as e:
         print(f'Cannot measure: {e}', file=sys.stderr)
@@ -247,6 +293,9 @@ def main():
     print(report['experiment'], '/ reference:', report['reference'])
     if 'stability' in report:
         print('Burst framing:', report['stability']['status'])
+    if 'outer_bands' in report:
+        bands = report['outer_bands']
+        print('Detail above/below UHD:', bands['status'], bands.get('matched_all', ''))
     for name, group in report['modes'].items():
         if group['status'] == 'consistent':
             w, h = group['span_percent']

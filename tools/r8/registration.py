@@ -84,7 +84,18 @@ def fit(src, dst, shape):
     centre = project(np.array([w/2, h/2])) / [WIDTH, HEIGHT] - .5
     scale = math.hypot(*matrix[0, :2])
     fraction = scale * np.array([w/WIDTH, h/HEIGHT])
+    # Independent x/y scales: refit all correspondences without imposing the
+    # target aspect ratio on the measured footprint. Keep the similarity model
+    # for edge locations, unless the two models disagree.
+    affine, support = cv.estimateAffine2D(src, dst, ransacReprojThreshold=3.0,
+                                          maxIters=4000, confidence=.999, refineIters=20)
+    if (affine is None or not np.isfinite(affine).all() or
+            support.sum() < max(36, .55 * len(src)) or np.linalg.det(affine[:, :2]) <= 0):
+        return _reject('independent axis check failed')
+    axes = np.linalg.norm(affine[:, :2], axis=0) * [w/WIDTH, h/HEIGHT]
     reasons = []
+    if np.max(np.abs(axes - fraction)) > .003:
+        reasons.append('independent axis scales disagree')
     if max(abs(centre)) > .015 or abs(angle) > .5:
         reasons.append('framing changed')
     if residual > 2.2 or disagreement > 3.5:
@@ -101,6 +112,7 @@ def fit(src, dst, shape):
     half_margin = (1 - fraction) / 2
     margins = np.r_[half_margin + centre, half_margin - centre]
     return dict(status='consistent', span_percent=(100 * fraction).tolist(),
+                affine_span_percent=(100 * axes).tolist(),
                 margin_ltrb_percent=(100 * margins).tolist(),
                 corners_px=project(corners).tolist(), **info)
 
@@ -110,12 +122,16 @@ def summarize(samples):
     if len(samples) < 2 or any(s['status'] != 'consistent' for s in samples):
         return _reject('one or more unreliable frames', samples=samples)
     spans = np.array([s['span_percent'] for s in samples])
+    axes = np.array([s['affine_span_percent'] for s in samples])
     margins = np.array([s['margin_ltrb_percent'] for s in samples])
-    if np.ptp(spans, axis=0).max() > .4 or np.ptp(margins, axis=0).max() > .6:
+    if (np.ptp(spans, axis=0).max() > .4 or np.ptp(axes, axis=0).max() > .4 or
+            np.ptp(margins, axis=0).max() > .6):
         return _reject('inconsistent framing across samples', samples=samples)
     return dict(status='consistent', samples=samples,
                 span_percent=np.median(spans, axis=0).tolist(),
                 span_range_pp=np.ptp(spans, axis=0).tolist(),
+                affine_span_percent=np.median(axes, axis=0).tolist(),
+                affine_span_range_pp=np.ptp(axes, axis=0).tolist(),
                 margin_ltrb_percent=np.median(margins, axis=0).tolist(),
                 max_residual_p90_px=max(s['residual_p90_px'] for s in samples),
                 max_model_disagreement_px=max(s['model_disagreement_px'] for s in samples))
