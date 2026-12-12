@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "R8.160/take.h"
+#include "test_pattern.h"
 
 static const struct r8_sample low = {2064,688,3612,3612*688,14,52,16,2064,684,3,6,25,1,1};
 static const struct r8_sample tiny = {128,80,240,240*80,14,5,3,123,79,1,1,25,0,0};
@@ -19,28 +20,6 @@ static void poison(void) { memset(arena, 0xA5, sizeof(arena)); }
 static void check_bytes(const uint8_t *p, size_t n, uint8_t value)
 {
     for (size_t i = 0; i < n; i++) assert(p[i] == value);
-}
-
-/* Independent synthetic pattern. Encode 14-bit samples as an LSB-first bit
- * stream; the tested take code must preserve groups, not decode them. */
-static void fill(const struct r8_sample *s, unsigned n)
-{
-    memset(src, 0xCD, (size_t)s->frame_size);
-    for (int y = 0; y < s->height; y++) {
-        uint8_t *p = src + (size_t)y * s->pitch;
-        unsigned pending = 0, bits = 0;
-        for (int x = 0; x < s->width; x++) {
-            unsigned sample = (17u*x + 131u*y + 997u*n) & 16383;
-            pending |= sample << bits;
-            bits += 14;
-            while (bits >= 8) {
-                *p++ = (uint8_t)pending;
-                pending >>= 8;
-                bits -= 8;
-            }
-        }
-        assert(!bits && !pending);
-    }
 }
 
 static uint32_t get32(const uint8_t *p)
@@ -80,7 +59,7 @@ static void exercise(struct r8_sample mode, enum r8_aspect aspect, uint32_t rate
     assert(r8_take_begin(&t, &mode, aspect, rate, frames, slots, total-1) == R8_NO_SPACE);
     assert(r8_take_begin(&t, &mode, aspect, rate, frames, slots, total) == R8_OPEN);
     for (unsigned i = 0; i < frames; i++) {
-        fill(&mode, i);
+        fill(src, &mode, i);
         uint64_t elapsed = (1000000000ULL * i + rate/2) / rate;
         uint64_t stamp = UINT64_MAX - 3000000 + elapsed;
         enum r8_status state = r8_take_push(&t, &mode, src, (size_t)mode.frame_size, UINT32_MAX-1+i, stamp);
@@ -108,7 +87,7 @@ static void test_errors(void)
     struct r8_sample mode = tiny;
     size_t bytes = (size_t)tiny.frame_size;
     poison();
-    fill(&tiny, 1);
+    fill(src, &tiny, 1);
     assert(r8_take_push(&t, &mode, src, bytes, 7, 700) == R8_IDLE);
 #define BEGIN() r8_take_begin(&t, &tiny, R8_THREE_TWO, 25000, 3, slots, available)
 #define PUSH(id, us) r8_take_push(&t, &mode, src, bytes, id, us)

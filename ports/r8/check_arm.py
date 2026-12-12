@@ -49,18 +49,23 @@ def compile_objects(module, sources, flags, required):
     return symbols(module, target, '--undefined-only')
 
 
-def check_take():
+def check_take(*, stream=False):
     with tempfile.TemporaryDirectory(prefix='r8-take-') as tmp:
         module = Path(tmp).resolve()
         (module/'build').mkdir()
-        for name in ('take.c', 'take.h', 'geometry.c', 'geometry.h'):
+        names = ['take.c', 'take.h', 'span.h', 'geometry.c', 'geometry.h']
+        if stream:
+            names.extend(['stream.c', 'stream.h'])
+        for name in names:
             shutil.copyfile(HERE/'R8.160'/name, module/name)
         flags = '-std=c11 -march=armv7-a -Wall -Wextra -Werror -Os -ffreestanding -nostdlib -c'.split()
         required = {'r8_take_begin', 'r8_take_push', 'r8_take_cancel', 'r8_fit_crops'}
-        imports = compile_objects(module, ['take.c', 'geometry.c'], flags, required)
+        if stream:
+            required.update({'r8_stream_begin', 'r8_stream_ready', 'r8_stream_cancel', 'r8_stream_step'})
+        imports = compile_objects(module, [n for n in names if n.endswith('.c')], flags, required)
         if imports - RUNTIME:
             raise ValueError(f'Unexpected take imports: {sorted(imports - RUNTIME)}')
-        print('Take imports:', ', '.join(sorted(imports)))
+        print('Stream imports:' if stream else 'Take imports:', ', '.join(sorted(imports)))
         print('Standalone ARM object only; no ML binding or camera test.')
 
 
@@ -73,7 +78,8 @@ def check(source, *, scope_only=False):
         # isolated object test, NOT the generic ARMv5TE ML module distribution.
         flags = ['-march=armv7-a', '-Werror', '-Wformat=2', '-fno-builtin-snprintf']
         sources = ['r8scope.c', 'geometry.c']
-        required = {'__module_info_r8scope', '__module_cbr_r8scope', 'r8_on_raw', 'r8_on_tick', 'r8_fit_crops'}
+        required = {'__module_info_r8scope', '__module_cbr_r8scope', 'r8_on_raw', 'r8_on_tick',
+                    'r8_on_vsync', 'r8_fit_crops'}
     else:
         flags = ['-march=armv5te', '-Wno-format']
         sources = SOURCES
@@ -110,14 +116,14 @@ def check(source, *, scope_only=False):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('source', type=Path, nargs='?', help='pinned R8.140 or (r8scope only) R8.150 tree; omit for take')
-    cli.add_argument('--target', choices=('mlv_lite', 'r8scope', 'take'), default='mlv_lite')
+    cli.add_argument('source', type=Path, nargs='?', help='pinned R8.140 or (r8scope only) R8.150 tree; omit for take/stream')
+    cli.add_argument('--target', choices=('mlv_lite', 'r8scope', 'take', 'stream'), default='mlv_lite')
     args = cli.parse_args()
     try:
-        if args.target == 'take':
+        if args.target in ('take', 'stream'):
             if args.source:
-                cli.error('take is independent of ML. Omit the source directory.')
-            check_take()
+                cli.error(f'{args.target} is independent of ML. Omit the source directory.')
+            check_take(stream=args.target == 'stream')
         else:
             if not args.source:
                 cli.error('Provide the pinned ML source directory.')

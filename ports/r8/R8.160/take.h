@@ -11,7 +11,8 @@
 enum r8_aspect { R8_THREE_TWO, R8_FOUR_THREE };
 enum r8_status {
     R8_IDLE, R8_OPEN, R8_COMPLETE, R8_CANCELLED, R8_BAD_PLAN, R8_NO_SPACE,
-    R8_BAD_SOURCE, R8_MODE_CHANGED, R8_BAD_SEQUENCE, R8_BAD_TIME
+    R8_BAD_SOURCE, R8_MODE_CHANGED, R8_BAD_SEQUENCE, R8_BAD_TIME,
+    R8_SOURCE_LOST, R8_OVERRUN, R8_TIMEOUT
 };
 
 /* Caller-owned. Treat fields as read-only after begin. Only `count` whole

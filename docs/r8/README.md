@@ -8,8 +8,8 @@
 | 路径 | 目前能做什么 | 还不能证明什么 |
 | --- | --- | --- |
 | 原厂 CR3 → 电脑 | 已实测一卷原厂多帧文件；导出 6000×4000 Bayer DNG，生成无声 SDR 预览 | 其余机型或拍摄模式兼容性、传感器实际帧率、长录能力、机内编码 |
-| R8 1.6.0 只读模块 | [r8scope](../../ports/r8/R8.160/) 单次接收 RAW 元数据，计算 3:2 和 4:3 候选窗口；已做模拟测试及 ARM 编译检查 | 尚无已验证的同版本核心，未在相机上运行 |
-| 合成 RAW → MLV 帧块 | [独立 C 原型](../../ports/r8/R8.160/take.c) 在预分配内存中裁切、校验时序并生成未压缩 VIDF；有逐采样回读测试 | 不接相机、不生成完整文件、不测实时吞吐 |
+| R8 1.6.0 只读模块 | [r8scope](../../ports/r8/R8.160/r8scope.c) 单次接收 RAW 元数据，计算 3:2 和 4:3 窗口；另可分别统计 VSYNC 与 RAW 更新回调 | 尚无已验证的同版本核心，未在相机上运行；回调不等于完整帧 |
+| 合成 RAW → MLV 帧块 | [逐帧接收原型](FRAME_SOURCE.md) 申请稳定读取已完成的帧，校验、裁切后释放；有双线程与逐采样回读测试 | 无真实帧源，不生成完整文件，不测机身吞吐 |
 | ML LiveView → MLV | 在独立 R8 1.4.0 参考源码上验证低分辨率采样窗口及编译；检查 MLV 文件结构 | 在 1.6.0 上启动、实机视野、丢帧和稳定性 |
 | 机内 3:2 / 4:3 MP4 | [同机位实测](FRAMING.md)这段原厂 UHD 保留照片约 84.35% 的高度，连拍约 99.97% | 尚无修改后编码链路或机内 Open Gate 视频验证 |
 
@@ -89,10 +89,15 @@ $env:R8_TEST_JPEG_ROLL = $env:R8_TEST_ROLL
 - `is_camera("R8", "1.6.0")` 只接受核心报告的这一机型和版本。默认关闭。按 SET 监听一次，5 秒内只接受未变动的 1×、未裁切短片待机；再次按 SET 取消或清除。`RAW LV off` 表示核心报告 RAW 未开启，`Waiting` 表示已开启但尚未收到更新。两者都不主动请求 RAW；等待期间允许其他来源开启 RAW。`Timed out` 只表示没有及时收到事件，不代表不支持全高读出。
 - 参考树 `src/raw.c` 只在 RAW 参数更新成功时发出 `CBR_RAW_INFO_UPDATE`，**不是逐帧通知**。菜单关闭时由 `CBR_SECONDS_CLOCK` 检查；重绘和事件本身也核对时间，不接受截止时刻及之后到达的事件。检测到标称帧率、UHD、低分辨率待机或其他受检模式变化即作废。只检查这些采样时刻，不能排除两次检查之间曾切换再复原，也不能替 1.6.0 验证 `is_movie_mode()`。
 - 事件回调处于 RAW 信号量内，只复制一次元数据，不等待、不读像素、不写卡、不计算窗口。RAW 未启用、API 版本未知或空缓冲会被拒绝。`Held` 表示历史快照，之后切换模式不会更新；`set` 是标称帧率，读出步长来自核心，都不是独立测量。
+- 独立的 `R8 LV events` 默认也关闭。SET 开始统计，首次满 5 秒的秒回调或菜单轮询封存两项计数，显示实际经过的毫秒数。`V` 是 VSYNC 回调次数，`RAW` 是元数据更新次数。再次 SET 取消或清除。轮询发现模式变化、超过 6500 ms 未封存或任一计数超过 1023 时，样本作废。VSYNC 内不读时钟、不调相机接口。[为什么不能把 V 当成帧数](FRAME_SOURCE.md#参考源码核对)。
 - [`geometry.c`](../../ports/r8/R8.160/geometry.c) 校验 14 位打包、行跨度、帧长度、有效区及采样步长。按 `(宽 × 横向步长) : (高 × 纵向步长)` 分别求精确 3:2 和 4:3 的最大内接窗口，并对齐到 8 像素列组、偶数行和 16 字节负载。另算保持有效区全宽做 3:2 至少还差多少行（不含对齐损耗）。即使差 0 行，也不能证明当前视野等同照片。
 - **两个测试用例，不是 1.6.0 实测**：用 1.4.0 参考待机几何输入，得到 1992×664 和 1760×660 的存储窗口，纵向步长是横向的两倍。用假设的方形采样 3840×2160 输入，3:2 只能内裁到 3240×2160；若要保留全宽，还差 400 行。两种情况下都没有多读出一行。
 
-**另一个编译参考**：[DangLamTung 的 R8.150 树](https://github.com/DangLamTung/magic-lantern-r8_build150/tree/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/platform/R8.150) 的 `features.h` 定义了 `CONFIG_RAW_LIVEVIEW`，但 [读出说明](https://github.com/DangLamTung/magic-lantern-r8_build150/blob/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/src/raw.c#L950-L959) 仍标注 1.4.0。该提交只用于 `r8scope` 的接口编译检查，不用于录制补丁、启动或实测推断。[reticulatedpines 的这个提交](https://github.com/reticulatedpines/magiclantern_simplified/tree/142472e95054d73640f50789ac0fd66325499d82/platform) 有 `RP.160`，不是 `R8.160`。这几棵树均未提供匹配的 1.6.0 平台。
+**另一个编译参考**：[DangLamTung 的 R8.150 树](https://github.com/DangLamTung/magic-lantern-r8_build150/tree/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/platform/R8.150) 的 `features.h` 定义了 `CONFIG_RAW_LIVEVIEW`，但 [读出说明](https://github.com/DangLamTung/magic-lantern-r8_build150/blob/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/src/raw.c#L950-L959) 仍标注 1.4.0。该提交用于核对回调来源与 `r8scope` 的接口编译检查，不用于录制补丁、启动或实测推断。[reticulatedpines 的这个提交](https://github.com/reticulatedpines/magiclantern_simplified/tree/142472e95054d73640f50789ac0fd66325499d82/platform) 有 `RP.160`，不是 `R8.160`。这几棵树均未提供匹配的 1.6.0 平台。
+
+### 从帧完成通知到短时录制缓冲
+
+[`stream.c`](../../ports/r8/R8.160/stream.c) 在 `take.c` 前增加了一个深度为 2 的通知队列。回调只提交帧标识，工作线程必须拿到同一帧的稳定读取权，才能复制。缓冲已被复用、序号异常、队列满或超时都中止，不补帧。**不把 `r8scope` 的事件接到录制入口**。详见[帧源接口、实机前提和测试范围](FRAME_SOURCE.md)。
 
 ### 短时 RAW 缓冲：合成帧实验
 
@@ -134,8 +139,14 @@ python ports/r8/check_arm.py ../r8-ref --target r8scope
 cc -std=c11 -Wall -Wextra -Werror -O2 ports/r8/test_take.c ports/r8/R8.160/take.c ports/r8/R8.160/geometry.c -o ../take-test.exe
 & ../take-test.exe
 python ports/r8/check_arm.py --target take
-# 仅指向自己刚编译的宿主端测试程序；Python 会执行它并在临时目录回读两种帧块。
+
+# 独立队列实验。若无 pthread，去掉 -DR8_TEST_THREADS -pthread 即可跳过双线程压力测试。
+cc -std=c11 -Wall -Wextra -Werror -O2 -DR8_TEST_THREADS -pthread ports/r8/test_stream.c ports/r8/R8.160/stream.c ports/r8/R8.160/take.c ports/r8/R8.160/geometry.c -o ../stream-test.exe
+& ../stream-test.exe
+python ports/r8/check_arm.py --target stream
+# 仅指向自己刚编译的宿主端测试程序；Python 会执行它们并在临时目录回读两种帧块。
 $env:R8_TEST_TAKE = (Resolve-Path ../take-test.exe).Path
+$env:R8_TEST_STREAM = (Resolve-Path ../stream-test.exe).Path
 python -m unittest discover -s tools/r8/tests -p test_formats.py -k TestMLV -v
 
 # 可选：独立检查另一棵参考树。仍只编译观察模块，并未放开机型过滤。
@@ -150,11 +161,11 @@ cc -std=c99 -Wall -Wextra -Werror ports/r8/test_gate.c -o ../gate-test.exe
 python ports/r8/check_arm.py ../r8-ref
 ```
 
-`cc` 可替换为 `zig cc`。`check_arm.py` 另需 `arm-none-eabi-{gcc,ld,nm,size}`（本地验证为 GCC 7-2017q4），及上游 README 生成工具 `python3`、`rst2html`（docutils）、`sh`、`cat`、`grep`、`sed` 在 PATH 中。检查在临时目录编译、执行 `ld -r` 并检查符号。`--target r8scope` 使用 ARMv7-A 以支持无锁状态交接，仅编译检查模块和几何计算，不应用录制补丁；还核对外部符号白名单。默认 `mlv_lite` 检查仍使用 ARMv5TE。两种参考树还用 [`test_layout.c`](../../ports/r8/test_layout.c) 静态核对 MLV 结构长度和字段偏移，不链接到观察模块。`--target take` 只需 ARM 工具链和 Python，单独编译 `take.c` 与 `geometry.c`，仅允许整除与内存复制、填充等运行库符号。以上都不生成安装文件，不验证核心接口能否解析、实时行为或设备兼容性。模拟测试使用 4096 组不同步长、起点组合，与逐个枚举合法宽度的结果交叉验证；这不是 4096 帧实拍。
+`cc` 可替换为 `zig cc`。`check_arm.py` 另需 `arm-none-eabi-{gcc,ld,nm,size}`（本地验证为 GCC 7-2017q4），及上游 README 生成工具 `python3`、`rst2html`（docutils）、`sh`、`cat`、`grep`、`sed` 在 PATH 中。检查在临时目录编译、执行 `ld -r` 并检查符号。`--target r8scope` 使用 ARMv7-A 以支持无锁状态交接，仅编译检查模块和几何计算，不应用录制补丁；还核对外部符号白名单。默认 `mlv_lite` 检查仍使用 ARMv5TE。两种参考树还用 [`test_layout.c`](../../ports/r8/test_layout.c) 静态核对 MLV 结构长度和字段偏移，不链接到观察模块。`--target take` 只需 ARM 工具链和 Python，单独编译 `take.c` 与 `geometry.c`；`--target stream` 在此基础上加入 `stream.c`。两者仅允许整除与内存复制、填充等运行库符号。以上都不生成安装文件，不验证核心接口能否解析、实时行为或设备兼容性。模拟测试使用 4096 组不同步长、起点组合，与逐个枚举合法宽度的结果交叉验证；这不是 4096 帧实拍。
 
 今后如取得上述 1.4.0 MLV Lite 配置的实拍文件，可用 `python tools/r8/check_mlv.py TAKE.MLV TAKE.M00` 按顺序传入全部分卷（单文件省略 `.M00`）。默认 `--profile legacy` 只接受上文 2008×664 的旧配置。`--profile fit-3x2` 或 `--profile fit-4x3` 分别检查表中两种合成配置，不能互换，不自动猜测。检查器核对头、序号、时间戳、块长度和已知几何，不解码画面；只有另行运行的合成集成测试比对采样值。`fileCount=0` 时无法仅靠头部证明最后一个分卷没有丢失。
 
-**下一步：**先核实可审查的 R8 1.6.0 核心、模块接口和退出方式，再拿到该版本的短片待机 RAW 元数据，比较低分辨率待机与正常待机的实际有效区和采样步长。需要另行确认逐帧就绪通知、缓冲所有权、释放时机与实际位序，之后才考虑低分辨率短时 MLV，验证真实视野、丢帧和缓冲占用。机内 MP4 需另做编码、回放、上下视野、持续帧率和稳定性验证，不能由照片或低分辨率 MLV 推断。
+**下一步：**先核实可审查的 R8 1.6.0 核心、模块接口和退出方式，再对比低分辨率与正常短片待机的 RAW 有效区、采样步长及回调计数。该版本的帧完成、缓冲持有、释放、缓存一致性与实际位序需要独立验证，之后才考虑低分辨率短时 MLV。机内 MP4 需另做编码、回放、上下视野、持续帧率和稳定性验证，不能由照片或低分辨率 MLV 推断。
 
 ## 来源与贡献说明
 

@@ -3,6 +3,7 @@
  * Copy 8-sample groups unchanged; never guess the camera's bit order.
  */
 #include "take.h"
+#include "span.h"
 #include <string.h>
 
 enum { HEADER = 64, SECTOR = 512, MAX_FRAMES = 60 };
@@ -29,14 +30,6 @@ static int same_source(const struct r8_sample *a, const struct r8_sample *b)
            a->nominal_fps == b->nominal_fps && a->uhd == b->uhd && a->low_standby == b->low_standby;
 }
 
-/* Flat, CPU-addressable memory only. Compare distances rather than adding
- * end pointers. Reject aliasing with the control block as well as source. */
-static int overlaps(const void *a, size_t an, const void *b, size_t bn)
-{
-    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
-    return x <= y ? y - x < an : x - y < bn;
-}
-
 enum r8_status r8_take_begin(struct r8_take *t, const struct r8_sample *mode,
                              enum r8_aspect aspect, uint32_t fps_milli, uint32_t frames,
                              void *slots, size_t capacity)
@@ -60,8 +53,8 @@ enum r8_status r8_take_begin(struct r8_take *t, const struct r8_sample *mode,
     if (!slots || (uintptr_t)slots % 16 || slot > capacity / frames)
         return t->status = R8_NO_SPACE;
     size_t used = (size_t)slot * frames; /* bound checked by division above */
-    if (used - 1 > UINTPTR_MAX - (uintptr_t)slots || overlaps(slots, used, t, sizeof(*t)) ||
-        overlaps(slots, used, mode, sizeof(*mode)))
+    if (used - 1 > UINTPTR_MAX - (uintptr_t)slots || r8_overlaps(slots, used, t, sizeof(*t)) ||
+        r8_overlaps(slots, used, mode, sizeof(*mode)))
         return t->status = R8_NO_SPACE;
     *t = (struct r8_take){.status = R8_OPEN, .mode = *mode, .crop = c, .slots = slots,
                           .slot_bytes = slot, .limit = frames, .fps_milli = fps_milli};
@@ -89,8 +82,8 @@ enum r8_status r8_take_push(struct r8_take *t, const struct r8_sample *mode,
     if (t->status != R8_OPEN) return t->status;
     if (!mode || !same_source(&t->mode, mode)) return t->status = R8_MODE_CHANGED;
     if (!src || bytes != (size_t)t->mode.frame_size || bytes - 1 > UINTPTR_MAX - (uintptr_t)src ||
-        overlaps(src, bytes, t->slots, (size_t)t->slot_bytes * t->limit) ||
-        overlaps(src, bytes, t, sizeof(*t)))
+        r8_overlaps(src, bytes, t->slots, (size_t)t->slot_bytes * t->limit) ||
+        r8_overlaps(src, bytes, t, sizeof(*t)))
         return t->status = R8_BAD_SOURCE;
     if (t->count && source_id != t->next_id) return t->status = R8_BAD_SEQUENCE;
     if (t->count && !on_time(t, timestamp_us)) return t->status = R8_BAD_TIME;

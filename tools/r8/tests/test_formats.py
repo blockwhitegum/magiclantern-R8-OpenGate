@@ -262,8 +262,15 @@ class TestMLV(Scratch):
 
     @unittest.skipUnless(os.environ.get('R8_TEST_TAKE'), 'set R8_TEST_TAKE to the host test_take executable')
     def test_c_vidf_roundtrip(self):
+        self.check_vidf(os.environ['R8_TEST_TAKE'])
+
+    @unittest.skipUnless(os.environ.get('R8_TEST_STREAM'), 'set R8_TEST_STREAM to the host test_stream executable')
+    def test_stream_vidf_roundtrip(self):
+        self.check_vidf(os.environ['R8_TEST_STREAM'])
+
+    def check_vidf(self, executable):
         a, b = self.root/'a.vidf', self.root/'b.vidf'
-        subprocess.run([os.environ['R8_TEST_TAKE'], a, b], check=True, stdout=subprocess.PIPE)
+        subprocess.run([executable, a, b], check=True, stdout=subprocess.PIPE)
         for source, name, w, h, x, y in ((a, 'fit-3x2', 1992, 664, 64, 18),
                                          (b, 'fit-4x3', 1760, 660, 176, 20)):
             # Python supplies synthetic file-level metadata only. Headers,

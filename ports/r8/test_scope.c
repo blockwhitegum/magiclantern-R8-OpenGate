@@ -65,13 +65,13 @@ static int raw_lv_is_enabled(void)
 }
 static void menu_add(const char *name, struct menu_entry *m, int count)
 {
-    assert(!item && !strcmp(name, "Debug") && count == 1);
+    assert(!item && !strcmp(name, "Debug") && count == 2);
     item = m;
-    item->selected = 1;
+    item[0].selected = item[1].selected = 1;
 }
 static void menu_remove(const char *name, struct menu_entry *m, int count)
 {
-    assert(item == m && !strcmp(name, "Debug") && count == 1);
+    assert(item == m && !strcmp(name, "Debug") && count == 2);
     item = NULL;
 }
 
@@ -228,6 +228,87 @@ static void test_wait(void)
     puts("Wait: RAW status, deadline, rollover, invalidation, re-arm and preemption passed");
 }
 
+static struct display census(void)
+{
+    struct display d = {0};
+    item[1].update(&item[1], &d);
+    return d;
+}
+
+static void event_set(void) { item[1].select(NULL, 1); }
+
+static void replace_census(void)
+{
+    on_clock = NULL;
+    event_set(); /* cancel while an old poll is preempted */
+    event_set();
+    assert(!CBR_VSYNC(0));
+}
+
+static void tick_in_poll(void)
+{
+    on_clock = NULL;
+    assert(!CBR_VSYNC(0));
+}
+
+static void test_census(void)
+{
+    assert(!init() && !strcmp(item[1].name, "R8 LV events"));
+    assert(!CBR_VSYNC(0) && !strcmp(census().value, "OFF"));
+    now_ms = UINT_MAX - 3000;
+    int before = queries;
+    event_set();
+    on_clock = tick_in_poll;
+    for (int i = 0; i < 150; i++) assert(!CBR_VSYNC(0));
+    assert(on_clock == tick_in_poll); /* no clock reads on VSYNC */
+    on_clock = NULL;
+    assert(!CBR_RAW_INFO_UPDATE(0) && !CBR_RAW_INFO_UPDATE(0) && queries == before);
+    now_ms += 4999;
+    assert(!strcmp(census().value, "Counting"));
+    now_ms += 201;
+    on_clock = tick_in_poll; /* one more callback during the closing poll */
+    assert(!CBR_SECONDS_CLOCK(0));
+    struct display d = census();
+    assert(!strcmp(d.value, "V:151 RAW:2 / 5200ms") && strstr(d.warning, "synthetic"));
+    assert(!CBR_VSYNC(0) && !CBR_RAW_INFO_UPDATE(0) && !strcmp(census().value, d.value));
+    event_set();
+
+    /* Both checks may be armed together. A held snapshot neither supplies
+     * a VSYNC nor terminates the independent event window. */
+    event_set();
+    assert(strstr(once().value, "Held"));
+    now_ms += 5000;
+    assert(!strcmp(census().value, "V:0 RAW:1 / 5000ms"));
+    event_set();
+    event_set();
+    now_ms += 5500;
+    on_clock = replace_census;
+    assert(!CBR_SECONDS_CLOCK(0) && !strcmp(census().value, "Counting"));
+    now_ms += 5000;
+    assert(!strcmp(census().value, "V:1 RAW:0 / 5000ms"));
+    event_set();
+    event_set();
+    lv_paused = 1;
+    assert(!CBR_SECONDS_CLOCK(0));
+    lv_paused = 0;
+    assert(!strcmp(census().value, "Invalid mode"));
+    event_set();
+    event_set();
+    now_ms += 6501;
+    assert(!strcmp(census().value, "Invalid sample"));
+    event_set();
+    for (int raw = 0; raw <= 1; raw++) {
+        event_set();
+        for (int i = 0; i < 1024; i++) assert(!(raw ? CBR_RAW_INFO_UPDATE(0) : CBR_VSYNC(0)));
+        assert(!strcmp(census().value, "Invalid sample"));
+        event_set();
+    }
+    event_set();
+    assert(!deinit() && !CBR_VSYNC(0) && !CBR_RAW_INFO_UPDATE(0));
+    assert(!init() && !strcmp(census().value, "OFF") && !deinit());
+    puts("Events: independent VSYNC/RAW counts, measured span, rollover, re-arm, overflow and invalidation passed");
+}
+
 /* Independent oracle: try all packed widths, keeping the largest legal one. */
 static int best_width(const struct r8_sample *s, int num, int den)
 {
@@ -291,6 +372,7 @@ int main(void)
 {
     test_observer();
     test_wait();
+    test_census();
     test_geometry();
     return 0;
 }
