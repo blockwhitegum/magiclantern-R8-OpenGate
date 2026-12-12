@@ -96,6 +96,28 @@ class TestContainer(Scratch):
         with self.assertRaises(ValueError):
             r8burst.playback_rate('source', [still, still])
 
+    def test_timed_jpeg_chunks(self):
+        def fake(first, second, timescale=30, samples_per_chunk=1):
+            entry = struct.pack('>24xHH54x', 1620, 1080) + box(b'JPEG', bytes(4))
+            tables = (box(b'stsd', struct.pack('>II', 0, 1) + box(b'CRAW', entry)) +
+                      box(b'stts', struct.pack('>4I', 0, 1, 2, 1)) +
+                      box(b'stsc', struct.pack('>5I', 0, 1, 1, samples_per_chunk, 1)) +
+                      box(b'stsz', struct.pack('>5I', 0, 0, 2, 8, 8)) +
+                      box(b'co64', struct.pack('>IIQQ', 0, 2, first, second)))
+            mdhd = box(b'mdhd', struct.pack('>12xII', timescale, 2))
+            jpeg = box(b'trak', box(b'mdia', mdhd + box(b'minf', box(b'stbl', tables))))
+            data = sample(jpeg, track(2, timing=(30, 2, [(2, 1)])))
+            return data[:-11] + box(b'mdat', bytes(16))
+
+        start = len(fake(0, 0)) - 16
+        self.path.write_bytes(fake(start, start+8))
+        self.assertEqual(cr3.jpeg_ranges(self.path), [(start, 8), (start+8, 8)])
+        for args in [(start-1, start+8), (start, start+7), (start, start+9),
+                     (start, start+8, 25), (start, start+8, 30, 2)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.path.write_bytes(fake(*args))
+                cr3.jpeg_ranges(self.path)
+
     def test_fixed_size_table(self):
         self.path.write_bytes(sample(track(9, fixed=12000)))
         self.assertEqual(cr3.inspect(self.path).frames, 9)

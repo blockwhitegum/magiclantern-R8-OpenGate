@@ -154,11 +154,12 @@ def _choose(moov):
     return replace(best, nominal_fps=_nominal_fps(mdia, stbl, best.frames))
 
 
-def inspect(path: Path) -> RawTrack:
+def _metadata(path: Path):
     # Rolls may be several GB; never read an mdat into memory to count frames.
     end = path.stat().st_size
     brand = False
     moov = None
+    media = []
     with path.open('rb') as src:
         while src.tell() < end:
             pos = src.tell()
@@ -179,6 +180,8 @@ def inspect(path: Path) -> RawTrack:
             src.seek(pos + head)
             if kind == b'ftyp' and size >= head + 4:
                 brand = src.read(4) == b'crx '
+            if kind == b'mdat':
+                media.append((pos + head, pos + size))
             if kind == b'moov':
                 if moov is not None or size > 32 * 1024**2:
                     raise ValueError('Unexpected CR3 movie metadata size/count')
@@ -188,4 +191,52 @@ def inspect(path: Path) -> RawTrack:
         raise ValueError('Not a Canon CR3 file')
     if _ascii_tag(moov, b'CMT1', 272) != 'Canon EOS R8':
         raise ValueError('Expected EOS R8 camera model in CMT1')
+    return moov, media
+
+
+def inspect(path: Path) -> RawTrack:
+    moov, _ = _metadata(path)
     return replace(_choose(moov), firmware=_firmware(moov))
+
+
+def jpeg_ranges(path: Path):
+    """Only the tested R8 roll layout: one 1620x1080 JPEG per chunk, in sample order."""
+    moov, media = _metadata(path)
+    raw = _choose(moov)
+    tracks = []
+    for mdia in children(moov, b'trak', b'mdia'):
+        for stbl in children(mdia, b'minf', b'stbl'):
+            for desc in children(stbl, b'stsd'):
+                for entry in children(desc[8:], b'CRAW'):
+                    if list(children(entry[82:], b'JPEG')):
+                        tracks.append((mdia, stbl, entry))
+    if len(tracks) != 1 or not raw.nominal_fps:
+        raise ValueError('Expected a timed roll with one embedded JPEG track')
+    mdia, stbl, entry = tracks[0]
+    if (unpack_from('>HH', entry, 24) != (1620, 1080) or
+            _nominal_fps(mdia, stbl, raw.frames) != raw.nominal_fps):
+        raise ValueError('Unexpected JPEG size or timing')
+
+    def table(kind, size):
+        items = list(children(stbl, kind))
+        if len(items) != 1 or len(items[0]) != size or items[0][:4] != bytes(4):
+            raise ValueError('Unsupported JPEG sample table')
+        return items[0]
+
+    count = raw.frames
+    offsets = table(b'co64', 8 + 8 * count)
+    sizes = table(b'stsz', 12 + 4 * count)
+    if (unpack_from('>4I', table(b'stsc', 20), 4) != (1, 1, 1, 1) or
+            unpack_from('>I', offsets, 4)[0] != count or unpack_from('>II', sizes, 4) != (0, count)):
+        raise ValueError('Expected one JPEG per chunk and RAW sample')
+    spans = []
+    end = 0
+    for i in range(count):
+        pos, = unpack_from('>Q', offsets, 8 + i * 8)
+        size, = unpack_from('>I', sizes, 12 + i * 4)
+        if (not 4 <= size <= 8 * 1024**2 or pos < end or
+                not any(lo <= pos and pos + size <= hi for lo, hi in media)):
+            raise ValueError('Overlapping, unordered or out-of-bounds JPEG samples')
+        spans.append((pos, size))
+        end = pos + size
+    return spans

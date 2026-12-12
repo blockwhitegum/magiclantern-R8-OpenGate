@@ -103,6 +103,8 @@ BOOTFLAG.TXT
 *.DNG
 *.dng
 R8_samples/
+R8_results/
+tools/r8/**/overlay.png
 .r8-build/
 tools/r8/**/report.json
 ports/r8/*.o
