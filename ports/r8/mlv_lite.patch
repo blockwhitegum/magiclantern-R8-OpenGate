@@ -1,0 +1,277 @@
+diff --git a/modules/raw_video/mlv_lite/mlv_lite.c b/modules/raw_video/mlv_lite/mlv_lite.c
+index 317a1ac..685648c 100644
+--- a/modules/raw_video/mlv_lite/mlv_lite.c
++++ b/modules/raw_video/mlv_lite/mlv_lite.c
+@@ -43,6 +43,7 @@
+  */
+ 
+ #define __MLV_LITE_C__
++#include "r8_gate.h"
+ 
+ #include <module.h>
+ #include <dryos.h>
+@@ -325,6 +326,41 @@ static volatile int raw_recording_state = RAW_IDLE;
+ 
+ #define VIDF_HDR_SIZE 64
+ 
++/* Session-only opt-in. A matching ML core must already supply the RAW LV API.
++ * No mode changes here: we consume only the buffer that is already present. */
++enum { OG_OFF, OG_INSPECT, OG_CAPTURE };
++static int r8_mode;
++static int r8_max_mode;
++static volatile int r8_capture_pending;
++
++static const char *r8_preflight(struct r8_window *window)
++{
++    if (!r8_max_mode) return "Unsupported camera/firmware";
++    if (!raw_video_enabled || !lv || !is_movie_mode() || lv_dispsize != 1 || video_mode_crop)
++        return "Use movie standby, no crop/zoom";
++    if (h264_proxy_menu || RECORDING_H264) return "Turn off H.264 and proxy";
++    if (output_format != OUTPUT_14BIT_NATIVE) return "Choose uncompressed 14-bit";
++    if (card_spanning || pre_record || rec_trigger || dolly_mode || warm_up || small_hacks)
++        return "Disable pre-rec, trigger, dolly and hacks";
++    if (!raw_info.buffer || !raw_lv_settings_still_valid()) return "RAW LV not ready";
++    const struct r8_readout r = {
++        raw_info.width, raw_info.height, raw_info.pitch, raw_info.bits_per_pixel,
++        raw_info.active_area.x1, raw_info.active_area.y1,
++        raw_info.active_area.x2, raw_info.active_area.y2,
++        raw_capture_info.binning_x + raw_capture_info.skipping_x,
++        raw_capture_info.binning_y + raw_capture_info.skipping_y,
++        fps_get_current_x1000()
++    };
++    return r8_plan_window(&r, window);
++}
++
++static int r8_window_matches(void)
++{
++    struct r8_window gate;
++    return r8_max_mode == OG_CAPTURE && r8_mode == OG_CAPTURE && !r8_preflight(&gate) &&
++           res_x == gate.w && res_y == gate.h && skip_x == gate.x && skip_y == gate.y;
++}
++
+ /* one video frame */
+ struct frame_slot
+ {
+@@ -754,7 +790,7 @@ void update_resolution_params()
+     int sampling_x   = raw_capture_info.binning_x + raw_capture_info.skipping_x;
+     int sampling_y   = raw_capture_info.binning_y + raw_capture_info.skipping_y;
+ 
+-    squeeze_factor = sampling_y * 1.0 / sampling_x;
++    squeeze_factor = (sampling_y > 0 && sampling_x > 0) ? sampling_y * 1.0 / sampling_x : 1.0f;
+ 
+     /* res X */
+     res_x = MIN(resolution_presets_x[resolution_index_x] + res_x_fine, max_res_x);
+@@ -770,6 +806,14 @@ void update_resolution_params()
+     int den = aspect_ratio_presets_den[aspect_ratio_index];
+     res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
+ 
++    /* Frame size, slot allocation, RAWI and the EDMAC copy must agree. */
++    struct r8_window gate;
++    if (r8_max_mode == OG_CAPTURE && r8_mode == OG_CAPTURE && !r8_preflight(&gate))
++    {
++        res_x = gate.w;
++        res_y = gate.h;
++    }
++
+     if (!OUTPUT_COMPRESSION)
+     {
+         /* check EDMAC restrictions (W * H multiple of 16 bytes) */
+@@ -1104,7 +1148,7 @@ static int calc_crop_factor()
+     int camera_crop  = raw_capture_info.sensor_crop;
+     int sampling_x   = raw_capture_info.binning_x + raw_capture_info.skipping_x;
+ 
+-    if (res_x == 0) return 0;
++    if (res_x == 0 || sampling_x == 0) return 0;
+     return camera_crop * (sensor_res_x / sampling_x) / res_x;
+ }
+ 
+@@ -1399,7 +1443,7 @@ static MENU_UPDATE_FUNC(h264_proxy_update)
+ 
+ static inline int use_h264_proxy()
+ {
+-    if (!h264_proxy_menu)
++    if (r8_capture_pending || !h264_proxy_menu)
+     {
+         return 0;
+     }
+@@ -3082,6 +3126,12 @@ void process_frame(int next_fullsize_buffer_pos)
+ static REQUIRES(LiveViewTask)
+ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
+ {
++    if (r8_capture_pending && RAW_IS_RECORDING &&
++        (!compress_mq || !r8_window_matches()))
++    {
++        raw_recording_state = RAW_FINISHING;
++        return 0;
++    }
+     if (!raw_video_enabled) return 0;
+     if (!compress_mq) return 0;
+     if (!is_movie_mode()) return 0;
+@@ -3540,7 +3590,7 @@ void raw_video_rec_task(uint32_t card_index)
+         mlv_chunk = 0;
+         buffer_full = 0;
+ 
+-        if (lv_dispsize == 10)
++        if (!r8_capture_pending && lv_dispsize == 10)
+         {
+             /* assume x10 is for focusing */
+             /* todo: detect x5 preset in crop_rec? */
+@@ -3582,11 +3632,28 @@ void raw_video_rec_task(uint32_t card_index)
+ 
+         take_semaphore(settings_sem, 0);
+         update_resolution_params();
++        if (r8_capture_pending && !r8_window_matches())
++        {
++            give_semaphore(settings_sem);
++            NotifyBox(4000, "R8: readout or window changed");
++            goto cleanup;
++        }
+         alloc_dram3();          /* DIGIC X: only held while recording */
+-        setup_buffers();
++        int buffers_ok = setup_buffers();
++        if (r8_capture_pending && (!buffers_ok || valid_slot_count < 2 ||
++                                   !fullsize_buffers[0] || !fullsize_buffers[1] ||
++                                   fullsize_buffers[0] == fullsize_buffers[1] ||
++                                   fullsize_buffers[1] != UNCACHEABLE(raw_info.buffer)))
++        {
++            give_semaphore(settings_sem);
++            NotifyBox(4000, "R8: no capture buffers");
++            goto cleanup;
++        }
+         setup_bit_depth();
+         give_semaphore(settings_sem);
+ 
++        if (r8_capture_pending && !r8_window_matches()) goto cleanup;
++
+         /* create output file */
+         raw_movie_filename = get_next_raw_movie_file_name();
+         if (raw_movie_filename == NULL)
+@@ -3621,7 +3688,7 @@ void raw_video_rec_task(uint32_t card_index)
+         }
+ 
+         fps = fps_get_current_x1000();
+-        if (fps == 0)
++        if (fps == 0 || (r8_capture_pending && !r8_window_matches()))
+             goto cleanup;
+ 
+         /* signal start of recording to the compression task */
+@@ -4078,7 +4145,8 @@ abort_and_check_early_stop:
+ cleanup:
+     if (f)
+         finish_chunk(f, card_index);
+-    if (!written_total[card_index]
++    /* Early rejection must not unlink the previous take's filename. */
++    if (f && !written_total[card_index]
+         && raw_movie_filename != NULL)
+     {
+         FIO_RemoveFile(raw_movie_filename);
+@@ -4115,6 +4183,7 @@ cleanup:
+ 
+         ResumeLiveView();
+         redraw();
++        r8_capture_pending = 0;
+         raw_recording_state = RAW_IDLE;
+         mlv_rec_call_cbr(MLV_REC_EVENT_STOPPED, NULL);
+     }
+@@ -4131,12 +4200,30 @@ void raw_start_stop()
+     }
+     else
+     {
++        if (r8_capture_pending) return;
++        if (r8_mode != OG_OFF)
++        {
++            struct r8_window gate;
++            const char *err = r8_preflight(&gate);
++            if (err || r8_mode != OG_CAPTURE || r8_max_mode != OG_CAPTURE)
++            {
++                NotifyBox(4000, "R8: %s", err ? err : "Inspect only - REC blocked");
++                return;
++            }
++            r8_capture_pending = 1;
++        }
+         printf("Starting raw recording...\n");
+         /* raw_rec_task will change state to RAW_PREPARING */
+         gui_stop_menu();
+-        task_create("raw_rec_task1", 0x19, 0x1200, raw_video_rec_task, (void*)0);
++        if (((uint32_t)task_create("raw_rec_task1", 0x19, 0x1200, raw_video_rec_task, (void*)0) & 1)
++            && r8_capture_pending)
++        {
++            r8_capture_pending = 0;
++            NotifyBox(4000, "R8: could not start RAW task");
++            return;
++        }
+ 
+-        if (card_spanning)
++        if (!r8_capture_pending && card_spanning)
+         { // Create second task for SD card
+             task_create("raw_rec_task2", 0x1a, 0x1200, raw_video_rec_task, (void*)1);
+         }
+@@ -4181,6 +4268,32 @@ static MENU_UPDATE_FUNC(raw_playback_update)
+         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Record a video clip first.");
+ }
+ 
++static MENU_SELECT_FUNC(r8_gate_select)
++{
++    if (!r8_max_mode || !RAW_IS_IDLE || r8_capture_pending) return;
++    r8_mode = (r8_mode + (delta < 0 ? r8_max_mode : 1)) % (r8_max_mode + 1);
++}
++
++static MENU_UPDATE_FUNC(r8_gate_update)
++{
++    if (r8_mode == OG_OFF) return;
++    if (!raw_video_enabled || !lv)
++    {
++        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Enable RAW video in movie LiveView");
++        return;
++    }
++    /* Use the module's current snapshot, not an extra reconfiguration. */
++    struct r8_window gate;
++    const char *err = r8_preflight(&gate);
++    MENU_SET_HELP("RAW %dx%d, pitch %d, step %dx%d, %d mFPS",
++        raw_info.width, raw_info.height, raw_info.pitch,
++        raw_capture_info.binning_x + raw_capture_info.skipping_x,
++        raw_capture_info.binning_y + raw_capture_info.skipping_y,
++        fps_get_current_x1000());
++    if (err) MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "%s", err);
++    else MENU_SET_RINFO("%dx%d", gate.w, gate.h);
++}
++
+ static struct menu_entry raw_video_menu[] =
+ {
+     {
+@@ -4340,6 +4453,16 @@ static struct menu_entry raw_video_menu[] =
+                 .help2  = "If green (RD) is always above red (WR), it's safe to use single-buffering.",
+                 .advanced = 1,
+             },
++            {
++                .name = "R8 Open Gate",
++                .priv = &r8_mode,
++                .max = OG_CAPTURE,
++                .choices = CHOICES("OFF", "Inspect", "Low RAW"),
++                .select = r8_gate_select,
++                .update = r8_gate_update,
++                .help = "Low-res 3x6 standby only. Inspect blocks RAW REC.",
++                .help2 = "Low RAW overrides size/aspect; no proxy. No MP4.",
++            },
+             {
+                 .name = "Playback",
+                 .select = raw_playback_start,
+@@ -4711,9 +4834,18 @@ static unsigned int raw_rec_init()
+        raw_video_menu[0].help = "Record RAW video. Press SET to start.";
+     }
+ 
++    /* Not a boot port. Unmeasured 1.6.0 stays inspection-only even if a core exists. */
++    r8_max_mode = is_camera("R8", "1.4.0") ? OG_CAPTURE :
++                  is_camera("R8", "1.6.0") ? OG_INSPECT : OG_OFF;
++    r8_mode = OG_OFF;
+     // Hide card spanning on unsupported cams
+     for (struct menu_entry *e = raw_video_menu[0].children; !MENU_IS_EOL(e); e++)
+     {
++        if (e->priv == &r8_mode)
++        {
++            if (r8_max_mode == OG_OFF) e->shidden = 1;
++            else e->max = r8_max_mode;
++        }
+         if (!is_card_spanning_possible && streq(e->name, "Card Spanning"))
+         {
+             e->shidden = 1;

@@ -1,3 +1,7 @@
 # in-camera help: binary pages, and an index the camera splits at "\n" only
 *.bmh binary
 menuidx.dat -text
+
+# Unified diffs have a significant single space on blank context lines.
+# stage.py checks whitespace on actual additions with git apply --whitespace=error.
+ports/r8/*.patch text eol=lf whitespace=-blank-at-eol

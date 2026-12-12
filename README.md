@@ -1,3 +1,19 @@
+# EOS R8 Open Gate Lab
+
+**R8 固件 1.6.0：暂无可安装版本，尚未实现机内 Open Gate MP4 或连续全高 RAW。**
+本分支提供 [简体中文指南与验证记录](docs/r8/README.md)、[电脑端 CR3 工具](tools/r8/)
+和 [MLV Lite 源码实验](ports/r8/)。原厂 RAW 连拍只能提供短片段，电脑生成的预览不是机内视频。
+**请勿在 R8 上使用下方 R6 的安装说明或文件。**
+
+**Research branch, not an R8 firmware release.** The [offline tools](tools/r8/) inspect stock
+CR3 files and export 3:2 Bayer DNGs and optional silent review movies. Camera-written R8
+burst rolls still need validation. The [source experiment](ports/r8/) targets a separate,
+pinned **R8 1.4.0** reference tree. No working 1.6.0 core, in-camera MP4 or continuous
+full-height RAW has been demonstrated here. New R8 work is AI-generated, pending human review.
+
+<details>
+<summary>Inherited EOS R6 1.9.0 README — R6 only, NOT instructions for an R8</summary>
+
 Magic Lantern for the Canon EOS R6
 ==================================
 
@@ -123,3 +139,5 @@ camera hung, say how it came back (battery pull, card out).
 
 GPL v2, like Magic Lantern. Canon and EOS are trademarks of Canon Inc.; this project is not
 affiliated with Canon.
+
+</details>

@@ -96,4 +96,17 @@ developer_guide/developer_guide.pdf
 ML/SETTINGS/
 BOOTFLAG.TXT
 
+# R8 Lab: keep sensor data, burst reports and scratch builds private.
+*.MLV
+*.mlv
+*.[Mm][0-9][0-9]
+*.DNG
+*.dng
+R8_samples/
+.r8-build/
+tools/r8/**/report.json
+ports/r8/*.o
+ports/r8/*.mo
+ports/r8/gate-test
+
 syntax: regexp
