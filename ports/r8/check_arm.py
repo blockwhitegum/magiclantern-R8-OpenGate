@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from stage import MODULE, SCOPE, stage
+from stage import HERE, MODULE, SCOPE, stage
 
 
 PREFIX = 'arm-none-eabi-'
@@ -18,20 +18,50 @@ FLAGS = '''-mlong-calls -fno-strict-aliasing -ffast-math
 -I../../../include -I../../../src -I. -Wall -Werror=implicit-function-declaration
 -Wno-unused-function -c'''.split()
 SOURCES = ['mlv_lite.c', '../mlv_rec/mlv.c', '../../silent/lossless.c']
+RUNTIME = {'__aeabi_idiv', '__aeabi_idivmod', '__aeabi_uidiv', 'memcpy', 'memset'}
 # Scope has no reason to depend on the recorder, file APIs, hardware controls,
 # or a RAW request. Fail the check if any new import appears, even a weak one.
-SCOPE_IMPORTS = {
+SCOPE_IMPORTS = RUNTIME | {
     'is_camera', 'menu_add', 'menu_remove', 'snprintf', 'is_movie_mode',
     'lv', 'lv_paused', 'lv_dispsize', '__recording', '__recording_custom',
     'video_mode_crop', 'video_mode_fps', 'video_mode_standby_low_res', 'video_mode_uhd',
     'raw_lv_is_enabled', 'raw_info', 'raw_capture_info', 'get_ms_clock', 'video_mode_resolution',
-    '__aeabi_idiv', '__aeabi_idivmod', '__aeabi_uidiv', 'memcpy', 'memset',
 }
 
 
 def symbols(module, target, option):
     output = subprocess.check_output([PREFIX+'nm', option, target], cwd=module, text=True)
     return {line.split()[-1] for line in output.splitlines() if line.strip()}
+
+
+def compile_objects(module, sources, flags, required):
+    objects = []
+    for item in sources:
+        obj = 'build/' + Path(item).stem + '.o'
+        subprocess.run([PREFIX+'gcc', *flags, item, '-o', obj], cwd=module, check=True)
+        objects.append(obj)
+    target = 'build/r8-check.o'
+    subprocess.run([PREFIX+'ld', '-r', '-o', target, *objects], cwd=module, check=True)
+    missing = required - symbols(module, target, '--defined-only')
+    if missing:
+        raise ValueError(f'Missing symbols: {sorted(missing)}')
+    subprocess.run([PREFIX+'size', target], cwd=module, check=True)
+    return symbols(module, target, '--undefined-only')
+
+
+def check_take():
+    with tempfile.TemporaryDirectory(prefix='r8-take-') as tmp:
+        module = Path(tmp).resolve()
+        (module/'build').mkdir()
+        for name in ('take.c', 'take.h', 'geometry.c', 'geometry.h'):
+            shutil.copyfile(HERE/'R8.160'/name, module/name)
+        flags = '-std=c11 -march=armv7-a -Wall -Wextra -Werror -Os -ffreestanding -nostdlib -c'.split()
+        required = {'r8_take_begin', 'r8_take_push', 'r8_take_cancel', 'r8_fit_crops'}
+        imports = compile_objects(module, ['take.c', 'geometry.c'], flags, required)
+        if imports - RUNTIME:
+            raise ValueError(f'Unexpected take imports: {sorted(imports - RUNTIME)}')
+        print('Take imports:', ', '.join(sorted(imports)))
+        print('Standalone ARM object only; no ML binding or camera test.')
 
 
 def check(source, *, scope_only=False):
@@ -61,19 +91,13 @@ def check(source, *, scope_only=False):
         with (build/'module_strings.h').open('wb') as out:
             subprocess.run([sys.executable, '../../readme2modulestrings.py'], cwd=module,
                            stdout=out, check=True, env=dict(os.environ, PYTHONUTF8='1'))
-        objects = []
-        for item in sources:
-            obj = 'build/' + Path(item).stem + '.o'
-            subprocess.run([PREFIX+'gcc', *FLAGS, *flags, '-DMODULE_NAME='+module.name,
-                            item, '-o', obj], cwd=module, check=True)
-            objects.append(obj)
-        target = 'build/r8-check.o'
-        subprocess.run([PREFIX+'ld', '-r', '-o', target, *objects], cwd=module, check=True)
-        missing = required - symbols(module, target, '--defined-only')
-        if missing:
-            raise ValueError(f'Missing symbols: {sorted(missing)}')
+        options = [*FLAGS, *flags, '-DMODULE_NAME='+module.name]
+        # Check MLV offsets without linking the take code or the recorder into the observer.
+        subprocess.run([PREFIX+'gcc', *options, '-fsyntax-only', '-I../../raw_video/mlv_rec',
+                        str(HERE/'test_layout.c')], cwd=module, check=True)
+        print('Reference MLV header sizes and field offsets checked.')
+        imports = compile_objects(module, sources, options, required)
         if scope_only:
-            imports = symbols(module, target, '--undefined-only')
             expected = {'is_camera', 'raw_info', 'raw_capture_info', 'raw_lv_is_enabled',
                         'menu_add', 'menu_remove', 'snprintf', 'get_ms_clock', 'video_mode_resolution'}
             if expected - imports:
@@ -81,16 +105,22 @@ def check(source, *, scope_only=False):
             if imports - SCOPE_IMPORTS:
                 raise ValueError(f'Unexpected scope imports: {sorted(imports - SCOPE_IMPORTS)}')
             print('Scope imports:', ', '.join(sorted(imports)))
-        subprocess.run([PREFIX+'size', target], cwd=module, check=True)
     print('ARM compile + relocatable link only; unresolved core symbols are expected. No camera test.')
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('source', type=Path, help='pinned R8.140 Git tree, or R8.150 for r8scope only')
-    cli.add_argument('--target', choices=('mlv_lite', 'r8scope'), default='mlv_lite')
+    cli.add_argument('source', type=Path, nargs='?', help='pinned R8.140 or (r8scope only) R8.150 tree; omit for take')
+    cli.add_argument('--target', choices=('mlv_lite', 'r8scope', 'take'), default='mlv_lite')
     args = cli.parse_args()
     try:
-        check(args.source, scope_only=args.target == 'r8scope')
+        if args.target == 'take':
+            if args.source:
+                cli.error('take is independent of ML. Omit the source directory.')
+            check_take()
+        else:
+            if not args.source:
+                cli.error('Provide the pinned ML source directory.')
+            check(args.source, scope_only=args.target == 'r8scope')
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f'ARM check failed: {error}')

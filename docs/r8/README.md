@@ -9,6 +9,7 @@
 | --- | --- | --- |
 | 原厂 CR3 → 电脑 | 已实测一卷原厂多帧文件；导出 6000×4000 Bayer DNG，生成无声 SDR 预览 | 其余机型或拍摄模式兼容性、传感器实际帧率、长录能力、机内编码 |
 | R8 1.6.0 只读模块 | [r8scope](../../ports/r8/R8.160/) 单次接收 RAW 元数据，计算 3:2 和 4:3 候选窗口；已做模拟测试及 ARM 编译检查 | 尚无已验证的同版本核心，未在相机上运行 |
+| 合成 RAW → MLV 帧块 | [独立 C 原型](../../ports/r8/R8.160/take.c) 在预分配内存中裁切、校验时序并生成未压缩 VIDF；有逐采样回读测试 | 不接相机、不生成完整文件、不测实时吞吐 |
 | ML LiveView → MLV | 在独立 R8 1.4.0 参考源码上验证低分辨率采样窗口及编译；检查 MLV 文件结构 | 在 1.6.0 上启动、实机视野、丢帧和稳定性 |
 | 机内 3:2 / 4:3 MP4 | [同机位实测](FRAMING.md)这段原厂 UHD 保留照片约 84.35% 的高度，连拍约 99.97% | 尚无修改后编码链路或机内 Open Gate 视频验证 |
 
@@ -61,7 +62,7 @@ $py = '../r8-env/Scripts/python.exe'
 | 公开样片 6588（Dual Pixel RAW） | 多主轨拒绝，未误判为连拍 | 不支持双像素合成 |
 | 两段真实 CRX 负载组成的**合成**双帧文件 | 两次解码得到不同样值，DNG 读回一致，可生成预览 | 只测试选帧，不模拟佳能完整卷结构 |
 | 原厂 R8 1.6.0 RAW 连拍卷（本地单卷） | 全卷解码，6000×4000 DNG 读回逐帧一致，未发现完全重复的帧；另与内嵌 JPEG 序列交叉验证顺序 | 单一场景，不代表全部设置或长时间视频能力；不公开素材与逐帧摘要 |
-| MLV | 仅通过合成块测试 | 未取得 R8 实拍 MLV；检查器不对 RAW 图像解码 |
+| MLV | 在合成文件上核对结构，并单独核对 C 生成的 VIDF 采样 | 未取得 R8 实拍 MLV；检查器不对 RAW 图像解码 |
 
 ```powershell
 # 标准库用例可单独运行；缺少可选依赖或样片时，相关用例会跳过。
@@ -93,6 +94,22 @@ $env:R8_TEST_JPEG_ROLL = $env:R8_TEST_ROLL
 
 **另一个编译参考**：[DangLamTung 的 R8.150 树](https://github.com/DangLamTung/magic-lantern-r8_build150/tree/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/platform/R8.150) 的 `features.h` 定义了 `CONFIG_RAW_LIVEVIEW`，但 [读出说明](https://github.com/DangLamTung/magic-lantern-r8_build150/blob/5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc/src/raw.c#L950-L959) 仍标注 1.4.0。该提交只用于 `r8scope` 的接口编译检查，不用于录制补丁、启动或实测推断。[reticulatedpines 的这个提交](https://github.com/reticulatedpines/magiclantern_simplified/tree/142472e95054d73640f50789ac0fd66325499d82/platform) 有 `RP.160`，不是 `R8.160`。这几棵树均未提供匹配的 1.6.0 平台。
 
+### 短时 RAW 缓冲：合成帧实验
+
+[`take.c`](../../ports/r8/R8.160/take.c) 是独立的 C 数据处理代码，**没有接到 `r8scope`、相机内存或写卡接口**。调用方必须提供已完成、可由 CPU 读取且复制期间保持稳定的帧，以及独立的输出内存。`CBR_RAW_INFO_UPDATE` 不符合这个约定。参考树中也存在 CPU 无法直接寻址的缓冲区；不能把地址直接传给此原型。
+
+- `r8_take_begin` 按 `geometry.c` 规划选中的 3:2 或 4:3 窗口，为 2–60 帧检查整段空间、对齐和有效模式。帧率显式传入（单位 1/1000 fps），不能从菜单上的 24 或 30 判断是整数还是分数帧率。60 帧只是软件测试上限，不是机身容量。
+- `r8_take_push` 先检查源帧尺寸、输入输出重叠、模式、源序号和微秒时间戳。单帧间隔偏差或累计漂移达到半帧就中止；不补帧，不覆盖前帧。随后从每行复制完整的 8 像素组，不解码也不换位序，写入 64 字节头区和 512 字节对齐的 VIDF 帧块。失败、取消和完成后都不再写入，需显式重新开始。这是单生产者同步复制，不是实时队列。
+- [`test_take.c`](../../ports/r8/test_take.c) 生成合成帧。Python 只为集成测试构造文件级元数据，帧头和负载来自编译后的 C 代码。针对以下两个低分辨率用例，按参考用的 LSB-first 14 位格式独立解包，各 3 帧，共核对 7,452,864 个采样值。不能据此判断 1.6.0 的位序或覆盖范围。
+
+| 仅用于测试的输入 | 选择 | 存储宽×高 / 左上角 | 每帧含对齐的字节数 |
+| --- | --- | --- | ---: |
+| 2064×688，步长 3×6 | `fit-3x2` | 1992×664 / (64,18) | 2,315,264 |
+| 同上 | `fit-4x3` | 1760×660 / (176,20) | 2,033,152 |
+| 假设的 6000×4000，步长 1×1 | 3:2 大帧字节比对，2 帧 | 6000×4000 / (0,0) | 42,000,384 |
+
+以 29.97 fps 作预算，上表仅帧块分别需要约 **69.4、60.9、1258.8 MB/s**（十进制，不含文件级元数据、源帧缓冲与额外复制）。这是算术需求，不是存储卡测速或实机可达帧率。假设的 6000×4000 帧不来自 CR3 或已知 LiveView，也不是 MLV 检查器支持的低分辨率配置。
+
 ### 1.4.0 参考实验：MLV Lite
 
 - 参考代码描述电影低分辨率待机时 2064×688、3×6 采样，普通 FHD 为 2064×1168，UHD 为 6192×3496。变焦时的 6192×4120 不是持续全高录制的证据。照片 CR3 与 LiveView 行宽也不能互换。
@@ -113,6 +130,14 @@ cc -std=c11 -Wall -Wextra -Werror ports/r8/test_scope.c ports/r8/R8.160/geometry
 & ../scope-test.exe
 python ports/r8/check_arm.py ../r8-ref --target r8scope
 
+# 独立内存实验：不使用 ML 树。宿主端大帧测试约需 130 MB 额外内存。
+cc -std=c11 -Wall -Wextra -Werror -O2 ports/r8/test_take.c ports/r8/R8.160/take.c ports/r8/R8.160/geometry.c -o ../take-test.exe
+& ../take-test.exe
+python ports/r8/check_arm.py --target take
+# 仅指向自己刚编译的宿主端测试程序；Python 会执行它并在临时目录回读两种帧块。
+$env:R8_TEST_TAKE = (Resolve-Path ../take-test.exe).Path
+python -m unittest discover -s tools/r8/tests -p test_formats.py -k TestMLV -v
+
 # 可选：独立检查另一棵参考树。仍只编译观察模块，并未放开机型过滤。
 git clone --no-checkout https://github.com/DangLamTung/magic-lantern-r8_build150.git ../r8-ref150
 git -C ../r8-ref150 checkout --detach 5db1f71cd7609b1c0cdbd8daa905258ff6b4a7bc
@@ -125,11 +150,11 @@ cc -std=c99 -Wall -Wextra -Werror ports/r8/test_gate.c -o ../gate-test.exe
 python ports/r8/check_arm.py ../r8-ref
 ```
 
-`cc` 可替换为 `zig cc`。`check_arm.py` 另需 `arm-none-eabi-{gcc,ld,nm,size}`（本地验证为 GCC 7-2017q4），及上游 README 生成工具 `python3`、`rst2html`（docutils）、`sh`、`cat`、`grep`、`sed` 在 PATH 中。检查在临时目录编译、执行 `ld -r` 并检查符号。`--target r8scope` 使用 ARMv7-A 以支持无锁状态交接，仅编译检查模块和几何计算，不应用录制补丁；还核对外部符号白名单。默认 `mlv_lite` 检查仍使用 ARMv5TE。两者都不生成安装文件，不验证核心接口能否解析、实时行为或设备兼容性。模拟测试使用 4096 组不同步长、起点组合，与逐个枚举合法宽度的结果交叉验证；这不是 4096 帧实拍。
+`cc` 可替换为 `zig cc`。`check_arm.py` 另需 `arm-none-eabi-{gcc,ld,nm,size}`（本地验证为 GCC 7-2017q4），及上游 README 生成工具 `python3`、`rst2html`（docutils）、`sh`、`cat`、`grep`、`sed` 在 PATH 中。检查在临时目录编译、执行 `ld -r` 并检查符号。`--target r8scope` 使用 ARMv7-A 以支持无锁状态交接，仅编译检查模块和几何计算，不应用录制补丁；还核对外部符号白名单。默认 `mlv_lite` 检查仍使用 ARMv5TE。两种参考树还用 [`test_layout.c`](../../ports/r8/test_layout.c) 静态核对 MLV 结构长度和字段偏移，不链接到观察模块。`--target take` 只需 ARM 工具链和 Python，单独编译 `take.c` 与 `geometry.c`，仅允许整除与内存复制、填充等运行库符号。以上都不生成安装文件，不验证核心接口能否解析、实时行为或设备兼容性。模拟测试使用 4096 组不同步长、起点组合，与逐个枚举合法宽度的结果交叉验证；这不是 4096 帧实拍。
 
-今后如取得上述 1.4.0 MLV Lite 配置的实拍文件，可用 `python tools/r8/check_mlv.py TAKE.MLV TAKE.M00` 按顺序传入全部分卷（单文件省略 `.M00`）。它核对头、序号、时间戳、载荷长度和已知几何，不验证画面本身。`fileCount=0` 时无法仅靠头部证明最后一个分卷没有丢失。
+今后如取得上述 1.4.0 MLV Lite 配置的实拍文件，可用 `python tools/r8/check_mlv.py TAKE.MLV TAKE.M00` 按顺序传入全部分卷（单文件省略 `.M00`）。默认 `--profile legacy` 只接受上文 2008×664 的旧配置。`--profile fit-3x2` 或 `--profile fit-4x3` 分别检查表中两种合成配置，不能互换，不自动猜测。检查器核对头、序号、时间戳、块长度和已知几何，不解码画面；只有另行运行的合成集成测试比对采样值。`fileCount=0` 时无法仅靠头部证明最后一个分卷没有丢失。
 
-**下一步：**先核实可审查的 R8 1.6.0 核心、模块接口和退出方式，再拿到该版本的短片待机 RAW 元数据，比较低分辨率待机与正常待机的实际有效区和采样步长。之后才考虑低分辨率短时 MLV，验证真实视野、丢帧和缓冲占用。机内 MP4 需另做编码、回放、上下视野、持续帧率和稳定性验证，不能由照片或低分辨率 MLV 推断。
+**下一步：**先核实可审查的 R8 1.6.0 核心、模块接口和退出方式，再拿到该版本的短片待机 RAW 元数据，比较低分辨率待机与正常待机的实际有效区和采样步长。需要另行确认逐帧就绪通知、缓冲所有权、释放时机与实际位序，之后才考虑低分辨率短时 MLV，验证真实视野、丢帧和缓冲占用。机内 MP4 需另做编码、回放、上下视野、持续帧率和稳定性验证，不能由照片或低分辨率 MLV 推断。
 
 ## 来源与贡献说明
 

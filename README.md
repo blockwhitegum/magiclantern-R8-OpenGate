@@ -2,14 +2,15 @@
 
 **R8 固件 1.6.0：暂无可安装版本，尚未实现机内 Open Gate MP4 或连续全高 RAW。**
 本分支提供 [简体中文指南与验证记录](docs/r8/README.md)、[电脑端 CR3 工具](tools/r8/)、
-[同机位视野实测](docs/r8/FRAMING.md)和[面向 1.6.0 的只读检查模块源码](ports/r8/R8.160/)。
-检查模块只能等待已有的 RAW 更新，并计算候选裁切窗口；它不是启动核心或录像机。原厂 RAW 连拍只能提供短片段，电脑生成的预览不是机内视频。
+[同机位视野实测](docs/r8/FRAMING.md)、[面向 1.6.0 的只读检查模块](ports/r8/R8.160/r8scope.c)和[短时 RAW 缓冲原型](ports/r8/R8.160/take.c)。
+只读模块监听已有 RAW 更新，不启动数据流。缓冲原型单独用合成帧测试，未接入相机。电脑生成的预览不是机内视频。
 **请勿在 R8 上使用下方 R6 的安装说明或文件。**
 
 **Research branch, not an R8 firmware release.** The [offline tools](tools/r8/) inspect stock
 CR3 files and export 3:2 Bayer DNGs and optional silent review movies. One camera-written R8 1.6.0
 burst roll passed full-sequence pixel round-trip checks. The [one-shot observer](ports/r8/R8.160/) targets **R8 1.6.0** but is only
-compile-checked against reference ML interfaces. The separate [MLV Lite experiment](ports/r8/mlv_lite.patch)
+compile-checked against reference ML interfaces. The [in-memory VIDF prototype](ports/r8/R8.160/take.c)
+uses synthetic frames only and is not linked into the observer. The separate [MLV Lite experiment](ports/r8/mlv_lite.patch)
 targets **R8 1.4.0**. No working 1.6.0 core, in-camera MP4 or continuous
 full-height RAW has been demonstrated here. New R8 work is AI-generated, pending human review.
 

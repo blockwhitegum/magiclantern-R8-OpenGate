@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Synthetic *metadata* and sparse files. No camera, rawpy or network required."""
+"""Synthetic headers, sparse fixtures and optional host VIDF. No camera or network."""
 import json
+import os
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 import struct
@@ -201,21 +203,26 @@ class TestContainer(Scratch):
                 r8burst.check_mp4(self.path, '3840x2560', Fraction(30000,1001), 4)
 
 
-def mlv_chunk(path, frames, part=0, key=123, count=None, model=0x80000487, stride=3612, step=5, x=56):
+def mlv_chunk(path, frames, part=0, key=123, count=None, model=0x80000487, stride=3612, step=5,
+              x=56, y=18, dims=(2008, 664), api=1, frame_size=None, pan=None, extra=0, vidf=None):
     def header(tag, data):
         return struct.pack('<4sIQ', tag, 16+len(data), 0) + data
     with path.open('wb') as f:
         f.write(check_mlv.FILE.pack(b'MLVI', 52, b'v2.0', key, part, 0, 4, 1, 0,
                                    len(frames) if count is None else count, 0, 25000, 1000))
         if part == 0:
-            data = struct.pack('<HH8xIIIII24x4i88x', 2008, 664, 688, 2064, stride, stride*688, 14, 16, 52, 684, 2064)
+            data = struct.pack('<HHI4x5I24x4i92x', *dims, api, 688, 2064, stride,
+                               stride*688 if frame_size is None else frame_size, 14, 16, 52, 684, 2064)
             f.write(header(b'RAWI', data))
             f.write(header(b'RAWC', struct.pack('<8x4B4x', 3, 0, 1, step)))
             f.write(header(b'IDNT', struct.pack('<32xI32x', model)))
             f.write(header(b'NULL', bytes(32)))
+        if vidf is not None:
+            f.write(vidf)
+            return
         for number, timestamp in frames:
-            size = (64 + check_mlv.PAYLOAD + 4 + 511) & ~511
-            f.write(struct.pack('<4sIQIHHHHI', b'VIDF', size, timestamp, number, x, 18, x, 18, 32))
+            size = ((64 + dims[0]*dims[1]*14//8 + 4 + 511) & ~511) + extra
+            f.write(struct.pack('<4sIQIHHHHI', b'VIDF', size, timestamp, number, x, y, *(pan or (x, y)), 32))
             f.seek(size-33, 1)
             f.write(b'\0')  # sparse synthetic payload, never a camera clip
 
@@ -229,6 +236,58 @@ class TestMLV(Scratch):
         self.assertEqual((r['frames'], r['measured_fps'], r['display_equivalent']), (3, 25, [2008, 1328]))
         self.assertFalse(r['field_of_view_verified'])
 
+    def test_profiles_are_not_interchangeable(self):
+        configs = {'legacy': (2008, 664, 56, 18), 'fit-3x2': (1992, 664, 64, 18),
+                   'fit-4x3': (1760, 660, 176, 20)}
+        for name, (w, h, x, y) in configs.items():
+            mlv_chunk(self.path, self.frames, dims=(w, h), x=x, y=y)
+            for expected in configs:
+                if name == expected:
+                    r = check_mlv.check([self.path], profile=expected)
+                    self.assertEqual((r['crop'], r['stored']), ([x, y], [w, h]))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'RAWI'):
+                        check_mlv.check([self.path], profile=expected)
+            for bad in (dict(x=x+8, y=y), dict(x=x, y=y+2), dict(x=x, y=y, extra=512)):
+                with self.assertRaisesRegex(ValueError, 'payload'):
+                    mlv_chunk(self.path, self.frames, dims=(w, h), **bad)
+                    check_mlv.check([self.path], profile=name)
+        with self.assertRaisesRegex(ValueError, 'Unknown'):
+            check_mlv.check([self.path], profile='auto')
+
+    def test_fit_cumulative_drift(self):
+        mlv_chunk(self.path, [(0, 0), (1, 50000), (2, 100000)], dims=(1992, 664), x=64)
+        with self.assertRaisesRegex(ValueError, 'drift'):
+            check_mlv.check([self.path], profile='fit-3x2')
+
+    @unittest.skipUnless(os.environ.get('R8_TEST_TAKE'), 'set R8_TEST_TAKE to the host test_take executable')
+    def test_c_vidf_roundtrip(self):
+        a, b = self.root/'a.vidf', self.root/'b.vidf'
+        subprocess.run([os.environ['R8_TEST_TAKE'], a, b], check=True, stdout=subprocess.PIPE)
+        for source, name, w, h, x, y in ((a, 'fit-3x2', 1992, 664, 64, 18),
+                                         (b, 'fit-4x3', 1760, 660, 176, 20)):
+            # Python supplies synthetic file-level metadata only. Headers,
+            # timings and every byte of each VIDF come from the compiled C.
+            blocks = source.read_bytes()
+            mlv_chunk(self.path, self.frames, dims=(w, h), vidf=blocks)
+            result = check_mlv.check([self.path], profile=name)
+            self.assertEqual((result['frames'], result['measured_fps']), (3, 25))
+            self.assertFalse(result['field_of_view_verified'])
+            self.assertEqual(len(blocks), 3 * result['slot_bytes'])
+            with self.assertRaises(ValueError):
+                check_mlv.check([self.path])
+            for n in range(3):
+                base = n * result['slot_bytes']
+                self.assertEqual(struct.unpack_from('<Q', blocks, base+8)[0], n*40000)
+                for row in range(h):
+                    for col in range(0, w, 8):
+                        pos = base + 64 + (row*w + col)//8 * 14
+                        packed = int.from_bytes(blocks[pos:pos+14], 'little')
+                        pixels = [(packed >> (14*k)) & 16383 for k in range(8)]
+                        expected = [(17*(x+col+k) + 131*(y+row) + 997*n) & 16383 for k in range(8)]
+                        if pixels != expected:
+                            self.fail(f'{name} frame {n}, row {row}, column {col}: packed samples changed')
+
     def test_split(self):
         other = self.root/'next.M00'
         mlv_chunk(self.path, self.frames[:2])
@@ -241,7 +300,8 @@ class TestMLV(Scratch):
             check_mlv.check([self.path, other])
 
     def test_bad_metadata(self):
-        for kw in (dict(step=2), dict(x=52), dict(model=1), dict(stride=1000), dict(count=0), dict(count=5)):
+        for kw in (dict(step=2), dict(x=52), dict(model=1), dict(stride=1000), dict(count=0), dict(count=5),
+                   dict(frame_size=1), dict(api=2), dict(pan=(64,18)), dict(extra=-1)):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 mlv_chunk(self.path, self.frames, **kw)
                 check_mlv.check([self.path])
