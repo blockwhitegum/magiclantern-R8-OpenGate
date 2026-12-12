@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Prepare an isolated, pinned mlv_lite source tree, never an installation card."""
+"""Prepare an isolated, pinned ML source tree, never an installation card."""
 import argparse
 from pathlib import Path
 import shutil
@@ -11,9 +11,10 @@ import zipfile
 BASE = '8d47c764d678281f0598632f3b7960edd61ac68e'
 HERE = Path(__file__).resolve().parent
 MODULE = Path('modules/raw_video/mlv_lite')
+SCOPE = Path('modules/dev_tools/r8scope')
 
 
-def stage(source, output):
+def stage(source, output, *, scope_only=False):
     if output.exists() or output.is_symlink():
         raise ValueError('Output must be a new directory')
     git = ['git', '-C', str(source)]
@@ -27,13 +28,19 @@ def stage(source, output):
         subprocess.run(git + ['archive', '--format=zip', '-o', str(archive), BASE], check=True)
         with zipfile.ZipFile(archive) as z:
             z.extractall(work)
-        command = ['git', 'apply', '--no-index', '--whitespace=error']
-        patch = str(HERE/'mlv_lite.patch')
-        subprocess.run(command + ['--check', patch], cwd=work, check=True)
-        subprocess.run(command + [patch], cwd=work, check=True)
-        if '#include "r8_gate.h"' not in (work/MODULE/'mlv_lite.c').read_text(encoding='utf-8'):
-            raise ValueError('No module changes applied. Choose a directory outside other Git checkouts')
-        shutil.copyfile(HERE/'r8_gate.h', work/MODULE/'r8_gate.h')
+        if scope_only:
+            # No recorder patch or camera-specific platform files in this module.
+            (work/SCOPE).mkdir()
+            for name in ('README.rst', 'geometry.h', 'geometry.c', 'r8scope.c'):
+                shutil.copyfile(HERE/'R8.160'/name, work/SCOPE/name)
+        else:
+            command = ['git', 'apply', '--no-index', '--whitespace=error']
+            patch = str(HERE/'mlv_lite.patch')
+            subprocess.run(command + ['--check', patch], cwd=work, check=True)
+            subprocess.run(command + [patch], cwd=work, check=True)
+            if '#include "r8_gate.h"' not in (work/MODULE/'mlv_lite.c').read_text(encoding='utf-8'):
+                raise ValueError('No module changes applied. Choose a directory outside other Git checkouts')
+            shutil.copyfile(HERE/'r8_gate.h', work/MODULE/'r8_gate.h')
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         work.rename(output)

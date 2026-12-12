@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Compile-check a pinned mlv_lite in a disposable tree. No card/module is produced."""
+"""Compile-check one isolated ML experiment. No installation files are produced."""
 import argparse
 import os
 from pathlib import Path
@@ -8,26 +8,50 @@ import subprocess
 import sys
 import tempfile
 
-from stage import MODULE, stage
+from stage import MODULE, SCOPE, stage
 
 
-FLAGS = '''-march=armv5te -mlong-calls -fno-strict-aliasing -ffast-math
+PREFIX = 'arm-none-eabi-'
+FLAGS = '''-mlong-calls -fno-strict-aliasing -ffast-math
 -fsingle-precision-constant -fno-builtin-printf -fno-common -std=gnu99 -nostdlib -Os
--D__ARM__ -DMODULE -DMODULE_NAME=mlv_lite -DCONFIG_MAGICLANTERN=1 -DCONFIG_DEBUGMSG=0
+-D__ARM__ -DMODULE -DCONFIG_MAGICLANTERN=1 -DCONFIG_DEBUGMSG=0
 -I../../../include -I../../../src -I. -Wall -Werror=implicit-function-declaration
--Wno-unused-function -Wno-format -c'''.split()
+-Wno-unused-function -c'''.split()
 SOURCES = ['mlv_lite.c', '../mlv_rec/mlv.c', '../../silent/lossless.c']
+# Scope has no reason to depend on the recorder, file APIs, hardware controls,
+# or a RAW request. Fail the check if any new import appears, even a weak one.
+SCOPE_IMPORTS = {
+    'is_camera', 'menu_add', 'menu_remove', 'snprintf', 'is_movie_mode',
+    'lv', 'lv_paused', 'lv_dispsize', '__recording', '__recording_custom',
+    'video_mode_crop', 'video_mode_fps', 'video_mode_standby_low_res', 'video_mode_uhd',
+    'raw_lv_is_enabled', 'raw_info', 'raw_capture_info',
+    '__aeabi_idiv', '__aeabi_idivmod', '__aeabi_uidiv', 'memcpy', 'memset',
+}
 
 
-def check(source):
-    prefix = 'arm-none-eabi-'
+def symbols(module, target, option):
+    output = subprocess.check_output([PREFIX+'nm', option, target], cwd=module, text=True)
+    return {line.split()[-1] for line in output.splitlines() if line.strip()}
+
+
+def check(source, *, scope_only=False):
     for exe in ('gcc', 'ld', 'nm', 'size'):
-        if not shutil.which(prefix + exe):
-            raise ValueError(f'Missing {prefix}{exe} on PATH')
+        if not shutil.which(PREFIX + exe):
+            raise ValueError(f'Missing {PREFIX}{exe} on PATH')
+    if scope_only:
+        # The snapshot handoff needs lock-free ARMv7-A atomics. This is an
+        # isolated object test, NOT the generic ARMv5TE ML module distribution.
+        flags = ['-march=armv7-a', '-Werror', '-Wformat=2', '-fno-builtin-snprintf']
+        sources = ['r8scope.c', 'geometry.c']
+        required = {'__module_info_r8scope', '__module_cbr_r8scope', 'r8_on_raw', 'r8_fit_crops'}
+    else:
+        flags = ['-march=armv5te', '-Wno-format']
+        sources = SOURCES
+        required = {'r8_gate_update', 'r8_gate_select', 'r8_capture_pending'}
     with tempfile.TemporaryDirectory(prefix='r8-check-') as tmp:
         tree = Path(tmp).resolve()/'src'
-        stage(source, tree)
-        module = tree/MODULE
+        stage(source, tree, scope_only=scope_only)
+        module = tree/(SCOPE if scope_only else MODULE)
         build = module/'build'
         build.mkdir()
         shutil.copyfile(module/'README.rst', build/'README.rst')
@@ -37,24 +61,35 @@ def check(source):
             subprocess.run([sys.executable, '../../readme2modulestrings.py'], cwd=module,
                            stdout=out, check=True, env=dict(os.environ, PYTHONUTF8='1'))
         objects = []
-        for item in SOURCES:
+        for item in sources:
             obj = 'build/' + Path(item).stem + '.o'
-            subprocess.run([prefix+'gcc', *FLAGS, item, '-o', obj], cwd=module, check=True)
+            subprocess.run([PREFIX+'gcc', *FLAGS, *flags, '-DMODULE_NAME='+module.name,
+                            item, '-o', obj], cwd=module, check=True)
             objects.append(obj)
         target = 'build/r8-check.o'
-        subprocess.run([prefix+'ld', '-r', '-o', target, *objects], cwd=module, check=True)
-        symbols = subprocess.check_output([prefix+'nm', '--defined-only', target], cwd=module, text=True)
-        for name in ('r8_gate_update', 'r8_gate_select', 'r8_capture_pending'):
-            if not any(line.endswith(' ' + name) for line in symbols.splitlines()):
-                raise ValueError(f'Expected profile symbol not found: {name}')
-        subprocess.run([prefix+'size', target], cwd=module, check=True)
+        subprocess.run([PREFIX+'ld', '-r', '-o', target, *objects], cwd=module, check=True)
+        missing = required - symbols(module, target, '--defined-only')
+        if missing:
+            raise ValueError(f'Missing symbols: {sorted(missing)}')
+        if scope_only:
+            imports = symbols(module, target, '--undefined-only')
+            expected = {'is_camera', 'raw_info', 'raw_capture_info', 'raw_lv_is_enabled',
+                        'menu_add', 'menu_remove', 'snprintf'}
+            if expected - imports:
+                raise ValueError(f'Missing scope imports: {sorted(expected - imports)}')
+            if imports - SCOPE_IMPORTS:
+                raise ValueError(f'Unexpected scope imports: {sorted(imports - SCOPE_IMPORTS)}')
+            print('Scope imports:', ', '.join(sorted(imports)))
+        subprocess.run([PREFIX+'size', target], cwd=module, check=True)
     print('ARM compile + relocatable link only; unresolved core symbols are expected. No camera test.')
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('source', type=Path, help='pinned R8.140 upstream Git tree, not this R6 tree')
+    cli.add_argument('--target', choices=('mlv_lite', 'r8scope'), default='mlv_lite')
+    args = cli.parse_args()
     try:
-        check(cli.parse_args().source)
+        check(args.source, scope_only=args.target == 'r8scope')
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f'ARM check failed: {error}')
