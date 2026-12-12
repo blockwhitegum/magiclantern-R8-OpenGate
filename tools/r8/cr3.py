@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Read just enough of a Canon CR3 to distinguish a RAW burst from previews and Dual Pixel."""
 from dataclasses import dataclass, replace
-import re
+from fractions import Fraction
 from pathlib import Path
+import re
 from struct import unpack_from
 
 
@@ -13,6 +14,7 @@ class RawTrack:
     bits: int
     frames: int
     firmware: str | None = None
+    nominal_fps: str | None = None
 
     @property
     def weight(self):
@@ -105,15 +107,51 @@ def _track(stbl):
     return RawTrack(*raw[0], count)
 
 
+def _nominal_fps(mdia, stbl, frames):
+    """Use only the winning RAW track's uniform media timeline, not a shooting clock."""
+    if frames < 2:
+        return None
+    headers = list(children(mdia, b'mdhd'))
+    tables = list(children(stbl, b'stts'))
+    if len(headers) != 1 or len(tables) != 1:
+        return None
+    header, table = headers[0], tables[0]
+    if len(header) < 20 or len(table) < 16 or table[0] != 0:
+        return None
+    if header[0] == 0:
+        scale, duration = unpack_from('>II', header, 12)
+    elif header[0] == 1 and len(header) >= 32:
+        scale, duration = unpack_from('>IQ', header, 20)
+    else:
+        return None
+    entries, = unpack_from('>I', table, 4)
+    if not scale or not 1 <= entries <= frames or len(table) != 8 + 8 * entries:
+        return None
+    count = step = 0
+    for i in range(entries):
+        run, delta = unpack_from('>II', table, 8 + i * 8)
+        if not run or not delta or (step and delta != step):
+            return None
+        count += run
+        step = delta
+    if count != frames or count * step != duration:
+        return None
+    return str(Fraction(scale, step))
+
+
 def _choose(moov):
-    tracks = [t for stbl in children(moov, b'trak', b'mdia', b'minf', b'stbl')
-              if (t := _track(stbl)) is not None]
+    tracks = []
+    for mdia in children(moov, b'trak', b'mdia'):
+        for stbl in children(mdia, b'minf', b'stbl'):
+            t = _track(stbl)
+            if t is not None:
+                tracks.append((t, mdia, stbl))
     if not tracks:
         raise ValueError('No Canon CMP1 RAW track')
-    best = max(tracks, key=lambda t: t.weight)
-    if sum(t.weight == best.weight for t in tracks) != 1:
+    best, mdia, stbl = max(tracks, key=lambda item: item[0].weight)
+    if sum(t.weight == best.weight for t, _, _ in tracks) != 1:
         raise ValueError('Multiple main RAW tracks (e.g. Dual Pixel), not a supported burst')
-    return best
+    return replace(best, nominal_fps=_nominal_fps(mdia, stbl, best.frames))
 
 
 def inspect(path: Path) -> RawTrack:

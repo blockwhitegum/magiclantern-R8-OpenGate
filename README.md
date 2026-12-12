@@ -6,8 +6,8 @@
 **请勿在 R8 上使用下方 R6 的安装说明或文件。**
 
 **Research branch, not an R8 firmware release.** The [offline tools](tools/r8/) inspect stock
-CR3 files and export 3:2 Bayer DNGs and optional silent review movies. Camera-written R8
-burst rolls still need validation. The [source experiment](ports/r8/) targets a separate,
+CR3 files and export 3:2 Bayer DNGs and optional silent review movies. One camera-written R8 1.6.0
+burst roll passed full-sequence pixel round-trip checks. The [source experiment](ports/r8/) targets a separate,
 pinned **R8 1.4.0** reference tree. No working 1.6.0 core, in-camera MP4 or continuous
 full-height RAW has been demonstrated here. New R8 work is AI-generated, pending human review.
 

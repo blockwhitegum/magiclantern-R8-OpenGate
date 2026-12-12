@@ -31,11 +31,12 @@ class TestLocalDecode(unittest.TestCase):
         self.assertEqual(len(set(expected)), len(shots), 'Repeated source mosaic')
         with tempfile.TemporaryDirectory(prefix='r8-decode-') as tmp:
             out = Path(tmp)/'output'
-            r8burst.export(sources, out, Fraction(30000, 1001), preview=preview, limit=3)
+            r8burst.export(sources, out, Fraction(30000, 1001), preview=preview, limit=3, verify=True)
             report = json.loads((out/'report.json').read_text(encoding='utf-8'))
             self.assertEqual([t['frames'] for t in report['tracks']], [t.frames for t in tracks])
             self.assertFalse(report['capture_timing_measured'])
             self.assertFalse(report['audio'])
+            self.assertTrue(report['dng_pixels_verified'])
             self.assertEqual([(f['input'], f['sample']) for f in report['frames']], shots)
             self.assertEqual([f['sha256_mosaic_u16le'] for f in report['frames']], expected)
             files = sorted((out/'dng').glob('*.dng'))
@@ -44,6 +45,8 @@ class TestLocalDecode(unittest.TestCase):
                 with rawpy.imread(str(file)) as dng:
                     self.assertEqual(dng.raw_image.shape, (4000, 6000))
                     self.assertEqual(hashlib.sha256(dng.raw_image.astype('<u2', copy=False)).hexdigest(), digest)
+            with self.assertRaisesRegex(ValueError, 'round-trip mismatch'):
+                r8burst.verify_dng(files[0], expected[1])
             self.assertEqual(report['preview_geometry'], r8burst.preview_geometry(preview))
             self.assertTrue((out/'review.mp4').is_file())  # ffprobe QC already ran in export()
 

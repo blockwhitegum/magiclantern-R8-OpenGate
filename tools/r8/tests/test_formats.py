@@ -22,15 +22,22 @@ def box(tag, data, extended=False):
     return struct.pack('>I4s', 8+len(data), tag) + data
 
 
-def track(samples, width=6188, height=4120, fixed=0, preview=False):
+def track(samples, width=6188, height=4120, fixed=0, preview=False, timing=None, version=0):
     cmp1 = struct.pack('>8xIIII B 19x', width, height, width, height, 14)
     data = box(b'HEVC' if preview else b'CMP1', cmp1)
     desc = box(b'stsd', struct.pack('>II', 0, 1) + box(b'CRAW', bytes(82) + data))
     table = struct.pack('>III', 0, fixed, samples)
     if not fixed:
         table += struct.pack('>I', 1024) * samples
-    inner = box(b'stbl', desc + box(b'stsz', table))
-    return box(b'trak', box(b'mdia', box(b'minf', inner)))
+    header = times = b''
+    if timing is not None:
+        scale, duration, runs = timing
+        fmt = '>B11xII' if version == 0 else '>B19xIQ'
+        header = box(b'mdhd', struct.pack(fmt, version, scale, duration) + bytes(4))
+        times = box(b'stts', struct.pack('>II', 0, len(runs)) +
+                    b''.join(struct.pack('>II', *entry) for entry in runs))
+    inner = box(b'stbl', desc + times + box(b'stsz', table))
+    return box(b'trak', box(b'mdia', header + box(b'minf', inner)))
 
 
 def sample(*tracks, model=b'Canon EOS R8\0', firmware=None):
@@ -64,6 +71,30 @@ class TestContainer(Scratch):
             with self.subTest(label=label):
                 self.path.write_bytes(sample(track(1), firmware=label))
                 self.assertEqual(cr3.inspect(self.path).firmware, expected)
+
+    def test_source_rate_comes_from_main_raw_track(self):
+        for version in (0, 1):
+            thumb = track(57, 1624, 1080, timing=(25, 57, [(57, 1)]))
+            full = track(57, version=version, timing=(30000, 57057, [(40, 1001), (17, 1001)]))
+            self.path.write_bytes(sample(thumb, full, track(57, preview=True),
+                                         firmware=b'Firmware Version 1.6.0\0'))
+            tracks, shots = r8burst.plan([self.path], 3)
+            self.assertEqual(tracks[0], cr3.RawTrack(6188, 4120, 14, 57, '1.6.0', '30000/1001'))
+            self.assertEqual(r8burst.playback_rate('source', tracks), Fraction(30000, 1001))
+            self.assertEqual(r8burst.playback_rate('24', tracks), 24)
+            self.assertEqual(len(shots), 3)
+
+    def test_no_guessed_rate(self):
+        for timing in (None, (0, 3, [(3, 1)]), (30, 2, [(3, 1)]), (30, 4, [(4, 1)]),
+                       (30, 0, [(3, 0)]), (30, 4, [(2, 1), (1, 2)]), (30, 3, [])):
+            self.path.write_bytes(sample(track(3, timing=timing)))
+            t = cr3.inspect(self.path)
+            self.assertIsNone(t.nominal_fps)
+            with self.assertRaisesRegex(ValueError, 'numeric'):
+                r8burst.playback_rate('source', [t])
+        still = cr3.RawTrack(6188, 4120, 14, 1)
+        with self.assertRaises(ValueError):
+            r8burst.playback_rate('source', [still, still])
 
     def test_fixed_size_table(self):
         self.path.write_bytes(sample(track(9, fixed=12000)))
@@ -120,6 +151,8 @@ class TestContainer(Scratch):
     def test_never_reuse_or_publish_failed_output(self):
         self.path.write_bytes(sample(track(30)))
         output = self.root/'export'
+        with self.assertRaisesRegex(ValueError, 'requires DNG'):
+            r8burst.export([self.path], output, 25, dng=False, preview='1920x1280', verify=True)
         with self.assertRaisesRegex(ValueError, 'NEW'):
             r8burst.export([self.path], self.root, 25)
         with patch.object(r8burst, 'render', side_effect=ValueError('test failure')):

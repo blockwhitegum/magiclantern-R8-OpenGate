@@ -34,6 +34,14 @@ def plan(inputs, limit=None):
     return tracks, shots[:limit]
 
 
+def playback_rate(rate, tracks):
+    if rate == 'source':
+        if len(tracks) != 1 or tracks[0].frames < 2 or tracks[0].nominal_fps not in RATES:
+            raise ValueError('No supported uniform RAW roll timing; select a numeric --fps explicitly')
+        rate = tracks[0].nominal_fps
+    return Fraction(rate)
+
+
 def open_frame(raw, path, n):
     # LibRaw selects the CRX sample in identify() during open. With rawpy 0.28,
     # imread(..., shot_select=n) alone is too late and can duplicate frame 0.
@@ -120,6 +128,7 @@ def preview_cmd(path, rate, size):
             '-pix_fmt', 'rgb48le', '-s', '6000x4000', '-framerate', str(rate), '-i', 'pipe:0',
             '-an', '-vf', filters,
             '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-crf', '16', '-preset', 'fast',
+            '-x264-params', 'colorprim=bt709:transfer=iec61966-2-1:colormatrix=bt709',
             '-color_primaries', 'bt709', '-color_trc', 'iec61966-2-1', '-colorspace', 'bt709',
             '-movflags', '+faststart', str(path)]
 
@@ -138,7 +147,17 @@ def check_mp4(path, size, rate, count):
         raise ValueError(f'Review movie did not pass decode/QC: {v}')
 
 
-def render(inputs, work, tracks, shots, rate, dng, preview):
+def verify_dng(path, digest):
+    """Compare the decoded DNG plane with the crop used to write it, not the TIFF bytes."""
+    import rawpy
+    with rawpy.imread(str(path)) as dng:
+        pixels = dng.raw_image
+        if (pixels.shape != (4000, 6000) or
+                hashlib.sha256(pixels.astype('<u2', order='C', copy=False)).hexdigest() != digest):
+            raise ValueError(f'DNG round-trip mismatch: {path.name}')
+
+
+def render(inputs, work, tracks, shots, rate, dng, preview, verify=False):
     import numpy as np
     import rawpy
     if not hasattr(rawpy.RawPy, 'set_unpack_params') or rawpy.libraw_version < (0, 22, 0):
@@ -169,7 +188,10 @@ def render(inputs, work, tracks, shots, rate, dng, preview):
                     raise ValueError(f'Frame {i} repeats an earlier sensor mosaic exactly. Check roll decoding')
                 seen.add(digest)
                 if dng:
-                    write_dng(work/'dng'/f'R8_{i:06}.dng', mosaic, raw, rate)
+                    path = work/'dng'/f'R8_{i:06}.dng'
+                    write_dng(path, mosaic, raw, rate)
+                    if verify:
+                        verify_dng(path, digest)
                 if enc is not None:
                     if wb is None:
                         wb = list(raw.camera_whitebalance)
@@ -209,26 +231,30 @@ def render(inputs, work, tracks, shots, rate, dng, preview):
     report = {'source': 'CR3 roll' if len(inputs) == 1 else 'ordered stills',
               'tracks': [asdict(t) for t in tracks], 'playback_fps': str(rate),
               'capture_timing_measured': False, 'audio': False, 'dng': dng,
+              'dng_pixels_verified': verify,
               'sdr_preview': preview, 'preview_gain': gain,
               'preview_geometry': preview_geometry(preview) if preview else None, 'frames': frames}
     (work/'report.json').write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
 
 
-def export(inputs, output, rate, dng=True, preview=None, limit=None):
+def export(inputs, output, rate, dng=True, preview=None, limit=None, verify=False):
     if output.exists() or output.is_symlink():
         raise ValueError('Choose a NEW output directory; existing paths are never reused')
+    if verify and not dng:
+        raise ValueError('--verify-dng requires DNG export, not --mp4-only')
     if not dng and not preview:
         raise ValueError('Select DNG, MP4 or both')
     if preview and not all(shutil.which(cmd) for cmd in ('ffmpeg', 'ffprobe')):
         raise ValueError('For MP4 install ffmpeg (libx264) and ffprobe on PATH')
     tracks, shots = plan(inputs, limit)
+    rate = playback_rate(rate, tracks)
     output.parent.mkdir(parents=True, exist_ok=True)
     if dng and shutil.disk_usage(output.parent).free < len(shots)*48010000:
         raise ValueError('DNG needs about 48 MB/frame. Try a smaller --limit or --mp4-only')
     with tempfile.TemporaryDirectory(prefix='.r8-', dir=output.parent) as tmp:
         work = Path(tmp)/'output'
         work.mkdir()
-        render(inputs, work, tracks, shots, rate, dng, preview)
+        render(inputs, work, tracks, shots, rate, dng, preview, verify)
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         work.rename(output)
@@ -242,17 +268,19 @@ def main():
     make = cmd.add_parser('export', help='one CR3 roll OR multiple single CR3 stills in argument order')
     make.add_argument('inputs', type=Path, nargs='+')
     make.add_argument('-o', '--out', required=True, type=Path, help='new directory')
-    make.add_argument('--fps', required=True, choices=RATES, help='playback speed, NOT measured capture cadence')
+    make.add_argument('--fps', required=True, choices=('source', *RATES),
+                      help='source = nominal RAW roll timeline; NOT measured capture cadence')
     make.add_argument('--limit', type=int, help='only decode the first N frames for a quick check')
     make.add_argument('--preview', choices=SIZES, help='also make an SDR MP4')
     make.add_argument('--mp4-only', action='store_true', help='omit DNGs, requires --preview')
+    make.add_argument('--verify-dng', action='store_true', help='reopen each DNG and compare every sensor value')
     args = cli.parse_args()
     if args.mode == 'inspect':
         track = inspect(args.input)
         print(json.dumps(dict(asdict(track), kind='burst candidate' if track.frames > 1 else 'single photo',
                               dng_estimate_MB=48*track.frames), indent=2))
     else:
-        export(args.inputs, args.out, Fraction(args.fps), not args.mp4_only, args.preview, args.limit)
+        export(args.inputs, args.out, args.fps, not args.mp4_only, args.preview, args.limit, args.verify_dng)
         print(f'OK: {args.out}')
 
 
